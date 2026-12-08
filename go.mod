@@ -2,7 +2,7 @@ module github.com/moov-io/iso8583-connection
 
 go 1.26.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/moov-io/iso8583 v0.26.5
