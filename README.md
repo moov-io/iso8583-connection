@@ -380,7 +380,7 @@ addr := srv.Addr
 * For each connection, `Close` waits for the `Send` and `Reply` calls that are in progress and runs the `OnClose` option (if you set it) before it closes the connection. This can block for some time, because `OnClose` can send a message.
 * `Close` does not wait for the handlers that already run. Each `InboundMessageHandler` call runs in its own goroutine. When such a handler calls `c.Reply` after the connection is closed, `Reply` returns `connection.ErrConnectionClosed` and the peer does not get the reply.
 * `Close` has no context and no timeout.
-* Do not call `Close` from a handler added with `WithErrorHandler`. `Close` waits for the goroutine that runs the handler, so it never returns.
+* Do not call `Close` from a handler added with `WithErrorHandler`. The call does not return.
 * The connection closed handlers run in their own goroutines, so they can run after `Close` returns.
 
 To be sure that each request has a response, stop the clients first (or wait until they have no pending requests), and then call `Close`. Calling `Close` more than once is safe.

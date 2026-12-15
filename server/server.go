@@ -98,7 +98,8 @@ type Server struct {
 //     connections. The ReadTimeoutHandler is called each time ReadTimeout
 //     passes with no message. To close idle connections, call c.Close in it.
 //   - connection.ErrorHandler receives the errors of each connection. When the
-//     peer closes the connection, the error wraps io.EOF. Use errors.Is(err,
+//     peer closes the connection, the error wraps io.EOF, if your message
+//     length reader returns or wraps the read error with %w. Use errors.Is(err,
 //     io.EOF) to ignore it.
 //
 // The server errors, such as an error from the connection factory, go to the
@@ -222,7 +223,7 @@ func (s *Server) Start(addr string) error {
 // Close has no context or timeout. To be sure that all requests have a
 // response, stop the peer from sending first, and then call Close. It is safe
 // to call Close more than once. Do not call Close from a handler added with
-// WithErrorHandler, because Close waits for the goroutine that runs it.
+// WithErrorHandler, because the call does not return.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.isClosed {
