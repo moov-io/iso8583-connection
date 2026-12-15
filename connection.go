@@ -857,6 +857,12 @@ func (c *Connection) RejectMessage(rejectedMessage *iso8583.Message, rejectionEr
 	c.pendingRequestsMu.Lock()
 	response, found := c.respMap[reqID]
 	delivered := found && deliverErr(response.errCh, &RejectedMessageError{Err: rejectionError})
+	// Once rejected, the request is removed under the same lock, so a reply
+	// that arrives later is handled as unmatched, like any other late reply,
+	// and Send can only return the rejection.
+	if delivered {
+		delete(c.respMap, reqID)
+	}
 	c.pendingRequestsMu.Unlock()
 
 	if !found {

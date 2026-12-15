@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2096,6 +2097,55 @@ func TestClient_PendingRequests(t *testing.T) {
 
 			var rejectedErr *connection.RejectedMessageError
 			require.ErrorAs(t, <-sendErr, &rejectedErr)
+		}
+	})
+
+	t.Run("Send returns the rejection when the reply arrives right after RejectMessage", func(t *testing.T) {
+		// With one P, writing the reply readies the read loop after Send was
+		// readied by the rejection, so the reply is handled before Send picks
+		// its result: the case where both used to be waiting for Send.
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+		lateReplies := make(chan *iso8583.Message, 1)
+		c, peer := pipeConnection(t, connection.InboundMessageHandler(func(_ *connection.Connection, message *iso8583.Message) {
+			lateReplies <- message
+		}))
+
+		const rounds = 50
+
+		for i := 0; i < rounds; i++ {
+			stan := getSTAN()
+			message := newSTANMessage(t, stan)
+
+			sendErr := make(chan error, 1)
+			go func() {
+				_, err := c.Send(message, connection.SendTimeout(5*time.Second))
+				sendErr <- err
+			}()
+
+			// the request is pending once the peer has read it
+			_, err := readPeerMessage(peer)
+			require.NoError(t, err)
+
+			require.NoError(t, c.RejectMessage(newSTANMessage(t, stan), errors.New("message was rejected")))
+
+			// the reply is written immediately after the rejection
+			reply := newSTANMessage(t, stan)
+			reply.MTI("0810")
+			writePeerMessages(t, peer, reply)
+
+			var rejectedErr *connection.RejectedMessageError
+			require.ErrorAs(t, <-sendErr, &rejectedErr)
+
+			// the reply is handled as a late reply
+			select {
+			case late := <-lateReplies:
+				mti, err := late.GetMTI()
+				require.NoError(t, err)
+				require.Equal(t, "0810", mti)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the late reply was not passed to InboundMessageHandler")
+			}
 		}
 	})
 }
