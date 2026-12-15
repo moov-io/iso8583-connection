@@ -110,7 +110,9 @@ func (s *Server) AddConnectionHandler(h ConnectHandler) {
 // Start returns, the address of the listener is in the Addr field.
 //
 // Start returns an error if the server is already started or is closed. A
-// server can not start again after Close. Read Addr only after Start returns.
+// server can not start again after Close. If the listener fails, the server
+// reports the error to the error handlers, and Start can run again. Read Addr
+// only after Start returns.
 func (s *Server) Start(addr string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -157,6 +159,15 @@ func (s *Server) Start(addr string) error {
 				case <-s.closeCh:
 					return
 				default:
+					// The listener does not work any more. Release it, so
+					// Start can run again.
+					s.mu.Lock()
+					if s.ln == ln {
+						s.ln = nil
+					}
+					s.mu.Unlock()
+					ln.Close()
+
 					// TODO: better handle errors
 					s.handleError(err)
 					return
