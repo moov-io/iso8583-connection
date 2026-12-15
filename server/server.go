@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -104,22 +105,41 @@ func (s *Server) AddConnectionHandler(h ConnectHandler) {
 	s.connectHandlers = append(s.connectHandlers, h)
 }
 
+// Start listens on addr and accepts connections in the background. Use
+// "127.0.0.1:0" (or "127.0.0.1:") to let the system choose a free port. After
+// Start returns, the address of the listener is in the Addr field.
+//
+// Start returns an error if the server is already started or is closed. A
+// server can not start again after Close. Read Addr only after Start returns.
 func (s *Server) Start(addr string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.isClosed {
+		return errors.New("server is closed")
+	}
+	if s.ln != nil {
+		return errors.New("server is already started")
+	}
+
 	// create connection factory
-	if s.connectionFactory == nil {
-		connFactory, err := defaultServerConnectionFactory(s.spec, s.readMessageLength, s.writeMessageLength, s.connectionOpts...)
+	connectionFactory := s.connectionFactory
+	if connectionFactory == nil {
+		f, err := defaultServerConnectionFactory(s.spec, s.readMessageLength, s.writeMessageLength, s.connectionOpts...)
 		if err != nil {
 			return fmt.Errorf("creating default server connection factory: %w", err)
 		}
 
-		s.connectionFactory = connFactory
+		connectionFactory = f
 	}
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	// Store address and listener information for later
+
+	// Store the factory, address and listener information for later
+	s.connectionFactory = connectionFactory
 	s.Addr = ln.Addr().String()
 	s.ln = ln
 

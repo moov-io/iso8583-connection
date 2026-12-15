@@ -39,8 +39,10 @@ type Options struct {
 	// the ReadTimeout interval
 	ReadTimeoutHandler func(c *Connection)
 
-	// InboundMessageHandler is called when a message from the server is
-	// received and no matching request for it was found.
+	// InboundMessageHandler is called when a message from the peer is
+	// received and no matching request for it was found. If it is not set,
+	// such a message is dropped and the error is passed to ErrorHandler
+	// (when set).
 	// InboundMessageHandler should be safe for concurrent use. Use it
 	// for the following use cases:
 	// * to log timed out responses
