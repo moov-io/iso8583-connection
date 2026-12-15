@@ -111,8 +111,8 @@ func (s *Server) AddConnectionHandler(h ConnectHandler) {
 //
 // Start returns an error if the server is already started or is closed. A
 // server can not start again after Close. If the listener fails, the server
-// reports the error to the error handlers, and Start can run again. Read Addr
-// only after Start returns.
+// reports the error to the error handlers, and Start can run again, which sets
+// a new Addr. Read Addr only after Start returns.
 func (s *Server) Start(addr string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -193,7 +193,7 @@ func (s *Server) Start(addr string) error {
 				}
 				s.mu.Unlock()
 
-				err := s.handleConnection(conn)
+				err := s.handleConnection(conn, connectionFactory)
 				if err != nil {
 					s.handleError(err)
 				}
@@ -224,8 +224,8 @@ func (s *Server) Close() {
 	s.wg.Wait()
 }
 
-func (s *Server) handleConnection(conn net.Conn) error {
-	c, err := s.connectionFactory(conn)
+func (s *Server) handleConnection(conn net.Conn, connectionFactory ServerConnectionFactoryFunc) error {
+	c, err := connectionFactory(conn)
 	if err != nil {
 		return fmt.Errorf("creating connection using factory: %w", err)
 	}

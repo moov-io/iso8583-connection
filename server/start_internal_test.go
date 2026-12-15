@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,10 +15,11 @@ func TestServer_StartAfterListenerFailure(t *testing.T) {
 	s := New(nil, nil, nil)
 	defer s.Close()
 
+	var once sync.Once
 	failed := make(chan struct{})
 	require.NoError(t, s.SetOptions(
 		WithConnectionFactory(func(net.Conn) (*connection.Connection, error) { return nil, errors.New("not used") }),
-		WithErrorHandler(func(err error) { close(failed) }),
+		WithErrorHandler(func(err error) { once.Do(func() { close(failed) }) }),
 	))
 	require.NoError(t, s.Start("127.0.0.1:"))
 
@@ -34,7 +36,5 @@ func TestServer_StartAfterListenerFailure(t *testing.T) {
 	}
 
 	// the server is not listening, so Start can run again
-	require.Eventually(t, func() bool {
-		return s.Start("127.0.0.1:") == nil
-	}, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, s.Start("127.0.0.1:"))
 }
