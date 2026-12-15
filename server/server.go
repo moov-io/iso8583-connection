@@ -220,8 +220,12 @@ func (s *Server) Start(addr string) error {
 // after the connection is closed gets connection.ErrConnectionClosed, so the
 // peer can miss that reply.
 //
+// If a connection is already closing (for example, because your code called
+// Close on it), Close does not wait for that connection to finish.
+//
 // Close has no context or timeout. To be sure that all requests have a
-// response, stop the peer from sending first, and then call Close. It is safe
+// response, stop the peer from sending first, wait until the peer has received
+// each response, and then call Close. It is safe
 // to call Close more than once. Do not call Close from a handler added with
 // WithErrorHandler, because the call does not return.
 func (s *Server) Close() {

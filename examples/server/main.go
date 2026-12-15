@@ -157,18 +157,24 @@ func run(out io.Writer) error {
 	if err := c.Connect(); err != nil {
 		return fmt.Errorf("connecting: %w", err)
 	}
-	fmt.Fprintf(out, "signed on: %d\n", signedOn.Load())
+	if _, err := fmt.Fprintf(out, "signed on: %d\n", signedOn.Load()); err != nil {
+		return fmt.Errorf("writing output: %w", err)
+	}
 
 	if err := sendNetworkMessage(c, spec, "000002", codeEchoTest); err != nil {
 		return fmt.Errorf("echo test: %w", err)
 	}
-	fmt.Fprintf(out, "echo tests: %d\n", echoes.Load())
+	if _, err := fmt.Fprintf(out, "echo tests: %d\n", echoes.Load()); err != nil {
+		return fmt.Errorf("writing output: %w", err)
+	}
 
 	// Close sends the sign-off message (OnClose) and then closes the connection.
 	if err := c.Close(); err != nil {
 		return fmt.Errorf("closing connection: %w", err)
 	}
-	fmt.Fprintf(out, "signed on after sign-off: %d\n", signedOn.Load())
+	if _, err := fmt.Fprintf(out, "signed on after sign-off: %d\n", signedOn.Load()); err != nil {
+		return fmt.Errorf("writing output: %w", err)
+	}
 
 	// Second client: connect and stay idle. The server closes the connection.
 	idle, err := connection.New(srv.Addr, spec, examples.ReadMessageLength, examples.WriteMessageLength)
@@ -180,7 +186,9 @@ func run(out io.Writer) error {
 	}
 	select {
 	case <-idle.Done():
-		fmt.Fprintln(out, "idle connection closed by the server")
+		if _, err := fmt.Fprintln(out, "idle connection closed by the server"); err != nil {
+			return fmt.Errorf("writing output: %w", err)
+		}
 	case <-time.After(10 * idleTimeout):
 		return errors.New("the server did not close the idle connection")
 	}
