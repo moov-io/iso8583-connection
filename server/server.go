@@ -232,10 +232,14 @@ func (s *Server) handleConnection(conn net.Conn) error {
 }
 
 func (s *Server) handleError(err error) {
+	// copy the handlers and call them without the lock, so a handler can
+	// call Start
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	handlers := make([]ErrorHandler, len(s.errorHandlers))
+	copy(handlers, s.errorHandlers)
+	s.mu.Unlock()
 
-	for _, h := range s.errorHandlers {
+	for _, h := range handlers {
 		h(err)
 	}
 }

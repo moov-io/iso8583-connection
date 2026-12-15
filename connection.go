@@ -812,7 +812,7 @@ func (c *Connection) handleResponse(message *iso8583.Message) {
 			if err != nil {
 				mti = "unknown"
 			}
-			c.handleError(fmt.Errorf("no inbound message handler is set: dropped message with MTI %s", mti))
+			c.handleError(fmt.Errorf("no inbound message handler is set: dropped message with MTI %q", mti))
 		}
 	}
 }

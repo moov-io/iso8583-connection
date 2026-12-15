@@ -168,6 +168,36 @@ func TestServer_Start(t *testing.T) {
 		require.NotEmpty(t, s.Addr)
 	})
 
+	t.Run("error handler can call Start", func(t *testing.T) {
+		s := server.New(nil, nil, nil)
+		done := make(chan error, 1)
+
+		require.NoError(t, s.SetOptions(
+			server.WithConnectionFactory(func(conn net.Conn) (*connection.Connection, error) {
+				return nil, fmt.Errorf("factory error")
+			}),
+			server.WithErrorHandler(func(err error) {
+				// must return an error and must not wait for this handler
+				done <- s.Start("127.0.0.1:")
+			}),
+		))
+		require.NoError(t, s.Start("127.0.0.1:"))
+
+		defer s.Close()
+
+		conn, err := net.Dial("tcp", s.Addr)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		select {
+		case err := <-done:
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "already started")
+		case <-time.After(2 * time.Second):
+			t.Fatal("error handler did not return")
+		}
+	})
+
 	t.Run("can start again after a failed start", func(t *testing.T) {
 		s := server.New(testSpec, LengthHeaderReader, LengthHeaderWriter)
 		defer s.Close()
