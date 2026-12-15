@@ -85,7 +85,7 @@ func run(out io.Writer) error {
 	)
 
 	// The server handles the 0800 messages. Without this handler the server
-	// drops each inbound message and sends the error to the ErrorHandler.
+	// drops each inbound message, and the client gets a send timeout.
 	inboundHandler := func(c *connection.Connection, message *iso8583.Message) {
 		code, err := message.GetString(70)
 		if err != nil {

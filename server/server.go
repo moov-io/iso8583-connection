@@ -209,16 +209,20 @@ func (s *Server) Start(addr string) error {
 // connection. It returns after the accept loop and each connection are closed.
 //
 // Close does not drain. For each connection it waits for the Send and Reply
-// calls that are in progress and runs the OnClose option (if set), which can
-// take up to the send timeout. It does not wait for the handlers that already
-// run, such as InboundMessageHandler (each call runs in its own goroutine),
-// and it does not wait for the connection closed handlers (they run in their
-// own goroutines and can run after Close returns). Do not call Close from an
-// error handler, because Close waits for the goroutine that runs the handler. A handler that calls c.Reply
+// calls that are in progress and runs the OnClose option (if set). This can
+// block for some time, because OnClose can send a message.
+//
+// Close does not wait for the handlers that already run, such as
+// InboundMessageHandler (each call runs in its own goroutine). It does not
+// wait for the connection closed handlers either. They run in their own
+// goroutines and can run after Close returns. A handler that calls c.Reply
 // after the connection is closed gets connection.ErrConnectionClosed, so the
-// peer can miss that reply. Close has no context or timeout. To be sure that
-// all requests have a response, stop the peer from sending first, and
-// then call Close. It is safe to call Close more than once.
+// peer can miss that reply.
+//
+// Close has no context or timeout. To be sure that all requests have a
+// response, stop the peer from sending first, and then call Close. It is safe
+// to call Close more than once. Do not call Close from a handler added with
+// WithErrorHandler, because Close waits for the goroutine that runs it.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.isClosed {
