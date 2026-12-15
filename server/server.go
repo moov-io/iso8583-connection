@@ -48,12 +48,19 @@ var defaultServerConnectionFactory = func(spec *iso8583.MessageSpec, mlReader co
 }
 
 // Server is a simple iso8583 server implementation currently used to test
-// iso8583-client and most probably to be used for iso8583-test-harness
+// iso8583-client and most probably to be used for iso8583-test-harness. It is
+// meant for tests and simulators, not for production traffic.
+//
+// Create a server with New, set optional behavior with SetOptions and
+// AddConnectionHandler, then call Start. Call Close to stop it.
 type Server struct {
 	connectionOpts []connection.Option
 	ln             net.Listener
-	Addr           string
-	wg             sync.WaitGroup
+
+	// Addr is the address of the listener. It is set when Start returns, so
+	// use it to find the port when you start the server with port 0.
+	Addr string
+	wg   sync.WaitGroup
 
 	closeCh chan bool
 
@@ -77,8 +84,26 @@ type Server struct {
 	connectionFactory ServerConnectionFactoryFunc
 }
 
+// New creates a Server. The spec unpacks the messages that the server receives.
+// The mlReader and mlWriter read and write the message length header. The
+// server does not listen until you call Start.
+//
+// The connectionOpts apply to each connection that the server accepts. Use them
+// to set the behavior of the server for each connection:
+//
+//   - connection.InboundMessageHandler receives each message from the peer. Call
+//     c.Reply in it to send a response. If it is not set, the server drops
+//     the messages it receives.
+//   - connection.ReadTimeout and connection.ReadTimeoutHandler find idle
+//     connections. The ReadTimeoutHandler is called each time ReadTimeout
+//     passes with no message. To close idle connections, call c.Close in it.
+//   - connection.ErrorHandler receives the errors of each connection. When the
+//     peer closes the connection, the error wraps io.EOF. Use errors.Is(err,
+//     io.EOF) to ignore it.
+//
+// The server errors, such as an error from the connection factory, go to the
+// handlers set with WithErrorHandler.
 func New(spec *iso8583.MessageSpec, mlReader connection.MessageLengthReader, mlWriter connection.MessageLengthWriter, connectionOpts ...connection.Option) *Server {
-	// automatically choose port
 	return &Server{
 		connectionOpts:     connectionOpts,
 		closeCh:            make(chan bool),
@@ -88,6 +113,8 @@ func New(spec *iso8583.MessageSpec, mlReader connection.MessageLengthReader, mlW
 	}
 }
 
+// SetOptions sets the server options, for example WithConnectionFactory and
+// WithErrorHandler. Call it before Start.
 func (s *Server) SetOptions(opts ...func(*Server) error) error {
 	for _, opt := range opts {
 		if err := opt(s); err != nil {
@@ -98,6 +125,10 @@ func (s *Server) SetOptions(opts ...func(*Server) error) error {
 	return nil
 }
 
+// AddConnectionHandler adds a handler that is called for each new connection.
+// The handler gets the raw net.Conn, not a *connection.Connection, and runs in
+// its own goroutine. The server still reads from the connection, so the
+// handler must not read from it.
 func (s *Server) AddConnectionHandler(h ConnectHandler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -174,6 +205,20 @@ func (s *Server) Start(addr string) error {
 	return nil
 }
 
+// Close stops the server. It closes the listener and then closes each open
+// connection. It returns after the accept loop and each connection are closed.
+//
+// Close does not drain. For each connection it waits for the Send and Reply
+// calls that are in progress and runs the OnClose option (if set), which can
+// take up to the send timeout. It does not wait for the handlers that already
+// run, such as InboundMessageHandler (each call runs in its own goroutine),
+// and it does not wait for the connection closed handlers (they run in their
+// own goroutines and can run after Close returns). Do not call Close from an
+// error handler, because Close waits for the goroutine that runs the handler. A handler that calls c.Reply
+// after the connection is closed gets connection.ErrConnectionClosed, so the
+// peer can miss that reply. Close has no context or timeout. To be sure that
+// all requests have a response, stop the peer from sending first, and
+// then call Close. It is safe to call Close more than once.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.isClosed {

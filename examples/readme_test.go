@@ -44,7 +44,10 @@ func TestREADMEUsage(t *testing.T) {
 	pingHandler := func(c *connection.Connection) {
 		ping := iso8583.NewMessage(spec)
 		ping.MTI("0800")
-		_ = ping.Field(11, "000002")
+		if err := ping.Field(11, "000002"); err != nil {
+			log.Printf("setting field: %v", err)
+			return
+		}
 		_, err := c.Send(ping)
 		if err != nil {
 			log.Printf("ping: %v", err)
@@ -61,9 +64,14 @@ func TestREADMEUsage(t *testing.T) {
 			echo := iso8583.NewMessage(spec)
 			echo.MTI("0810")
 			if stan, err := message.GetString(11); err == nil && stan != "" {
-				_ = echo.Field(11, stan)
+				if err := echo.Field(11, stan); err != nil {
+					log.Printf("setting field: %v", err)
+					return
+				}
 			}
-			_ = c.Reply(echo)
+			if err := c.Reply(echo); err != nil {
+				log.Printf("reply: %v", err)
+			}
 		default:
 			log.Printf("unrecognized inbound MTI: %s", mti)
 		}
@@ -104,8 +112,13 @@ func TestREADMEConfigurationHandlers(t *testing.T) {
 	pingHandler := func(c *connection.Connection) {
 		ping := iso8583.NewMessage(spec)
 		ping.MTI("0800")
-		_ = ping.Field(11, "000003")
-		_, _ = c.Send(ping)
+		if err := ping.Field(11, "000003"); err != nil {
+			log.Printf("setting field: %v", err)
+			return
+		}
+		if _, err := c.Send(ping); err != nil {
+			log.Printf("ping: %v", err)
+		}
 	}
 
 	inboundMessageHandler := func(c *connection.Connection, message *iso8583.Message) {
@@ -117,7 +130,9 @@ func TestREADMEConfigurationHandlers(t *testing.T) {
 		case "0800":
 			echo := iso8583.NewMessage(spec)
 			echo.MTI("0810")
-			_ = c.Reply(echo)
+			if err := c.Reply(echo); err != nil {
+				log.Printf("reply: %v", err)
+			}
 		default:
 		}
 	}

@@ -540,8 +540,8 @@ func (c *Connection) writeMessage(message *iso8583.Message) error {
 }
 
 // Reply sends the message and does not wait for a reply to be received.
-// Any reply received for message send using Reply will be handled with
-// unmatchedMessageHandler
+// Any reply received for a message sent with Reply is passed to the
+// InboundMessageHandler option, if it is set.
 func (c *Connection) Reply(message *iso8583.Message) error {
 	c.mutex.Lock()
 	if c.closing {
