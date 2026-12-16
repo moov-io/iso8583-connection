@@ -19,6 +19,10 @@ import (
 var (
 	ErrConnectionClosed = errors.New("connection closed")
 	ErrSendTimeout      = errors.New("message send timeout")
+
+	// ErrRequestHasResult is returned by RejectMessage when the request
+	// already has a result, such as an earlier rejection or a write error.
+	ErrRequestHasResult = errors.New("request already has a result")
 )
 
 // RejectedMessageError is returned to the `Send` method caller when message is rejected.
@@ -476,6 +480,17 @@ func (c *Connection) Send(message *iso8583.Message, options ...Option) (*iso8583
 
 	var resp *iso8583.Message
 
+	// The request is pending from here until Send removes it below. Adding
+	// it here, before the write loop takes it, means it can never be added
+	// after Send has returned, so a reply to a request that timed out is
+	// always handled as unmatched.
+	c.pendingRequestsMu.Lock()
+	c.respMap[req.requestID] = response{
+		replyCh: req.replyCh,
+		errCh:   req.errCh,
+	}
+	c.pendingRequestsMu.Unlock()
+
 	c.requestsCh <- req
 
 	sendTimeoutTimer := time.NewTimer(sendTimeout)
@@ -494,6 +509,18 @@ func (c *Connection) Send(message *iso8583.Message, options ...Option) (*iso8583
 	c.pendingRequestsMu.Lock()
 	delete(c.respMap, req.requestID)
 	c.pendingRequestsMu.Unlock()
+
+	// RejectMessage queues its rejection and removes the request under the
+	// same lock, so a rejection queued as the timeout fired is in errCh now.
+	// It is returned instead of the timeout, as RejectMessage reported it
+	// delivered.
+	if errors.Is(err, ErrSendTimeout) {
+		select {
+		case queued := <-req.errCh:
+			err = queued
+		default:
+		}
+	}
 
 	// reply can still be received together with SendTimeout or another
 	// error. If we have InboundMessageHandler set, then we want reply to be
@@ -624,16 +651,8 @@ func (c *Connection) writeLoop() {
 
 		select {
 		case req := <-c.requestsCh:
-			// if it's a request message, not a response
-			if req.replyCh != nil {
-				c.pendingRequestsMu.Lock()
-				c.respMap[req.requestID] = response{
-					replyCh: req.replyCh,
-					errCh:   req.errCh,
-				}
-				c.pendingRequestsMu.Unlock()
-			}
-
+			// Send adds a request (not a reply) to respMap before handing
+			// it over, so it is already pending when it is written.
 			err = c.writeMessage(req.message)
 			if err != nil {
 				c.handleError(fmt.Errorf("writing message: %w", err))
@@ -848,6 +867,10 @@ func (c *Connection) Addr() string {
 // possible to return response to the caller. In such cases,
 // RejectedMessageError is returned.  It's up to the implementation to decide
 // when to call RejectMessage and when to return RejectedMessageError.
+//
+// When RejectMessage returns nil, Send returns the RejectedMessageError. It
+// returns ErrRequestHasResult when the request already has a result, and an
+// error when no pending request has the message's ID.
 func (c *Connection) RejectMessage(rejectedMessage *iso8583.Message, rejectionError error) error {
 	reqID, err := c.Opts.RequestIDGenerator.GenerateRequestID(rejectedMessage)
 	if err != nil {
@@ -870,7 +893,7 @@ func (c *Connection) RejectMessage(rejectedMessage *iso8583.Message, rejectionEr
 	}
 
 	if !delivered {
-		return fmt.Errorf("request with ID %s already has a result", reqID)
+		return fmt.Errorf("rejecting request with ID %s: %w", reqID, ErrRequestHasResult)
 	}
 
 	return nil

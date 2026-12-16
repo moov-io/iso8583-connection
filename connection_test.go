@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/moov-io/iso8583"
@@ -1940,9 +1941,9 @@ func TestClient_PendingRequests(t *testing.T) {
 		}
 
 		// every second reply reaches InboundMessageHandler
-		require.Eventually(t, func() bool {
-			return unmatched.Load() == rounds
-		}, 5*time.Second, 10*time.Millisecond, "second replies handled as unmatched: %d of %d", unmatched.Load(), rounds)
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			assert.Equal(collect, int32(rounds), unmatched.Load(), "second replies handled as unmatched")
+		}, 5*time.Second, 10*time.Millisecond)
 	})
 
 	t.Run("reply received as the connection fails is returned or handled as unmatched", func(t *testing.T) {
@@ -2104,6 +2105,9 @@ func TestClient_PendingRequests(t *testing.T) {
 		// With one P, writing the reply readies the read loop after Send was
 		// readied by the rejection, so the reply is handled before Send picks
 		// its result: the case where both used to be waiting for Send.
+		// GOMAXPROCS is process-wide, so this test must not run in parallel.
+		// Under -race the scheduler shuffles goroutines and the order is not
+		// forced, so there it checks the result without forcing the case.
 		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 
 		lateReplies := make(chan *iso8583.Message, 1)
@@ -2145,6 +2149,43 @@ func TestClient_PendingRequests(t *testing.T) {
 				require.Equal(t, "0810", mti)
 			case <-time.After(5 * time.Second):
 				t.Fatal("the late reply was not passed to InboundMessageHandler")
+			}
+		}
+	})
+
+	t.Run("reply to a request whose SendTimeout fired before it was written is handled as unmatched", func(t *testing.T) {
+		lateReplies := make(chan *iso8583.Message, 1)
+		c, peer := pipeConnection(t, connection.InboundMessageHandler(func(_ *connection.Connection, message *iso8583.Message) {
+			lateReplies <- message
+		}))
+
+		const rounds = 50
+
+		for i := 0; i < rounds; i++ {
+			stan := getSTAN()
+
+			sendErr := make(chan error, 1)
+			go func() {
+				// the timeout fires before the write loop takes the request
+				_, err := c.Send(newSTANMessage(t, stan), connection.SendTimeout(time.Nanosecond))
+				sendErr <- err
+			}()
+
+			request, err := readPeerMessage(peer)
+			require.NoError(t, err)
+			require.ErrorIs(t, <-sendErr, connection.ErrSendTimeout)
+
+			// the peer replies after Send has returned
+			request.MTI("0810")
+			writePeerMessages(t, peer, request)
+
+			select {
+			case late := <-lateReplies:
+				lateSTAN, err := late.GetString(11)
+				require.NoError(t, err)
+				require.Equal(t, stan, lateSTAN)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the reply was not passed to InboundMessageHandler")
 			}
 		}
 	})
