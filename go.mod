@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.27.5
 
 require (
-	github.com/moov-io/iso8583 v0.26.6
+	github.com/moov-io/iso8583 v0.27.0
 	github.com/stretchr/testify v1.12.1
 )
 
