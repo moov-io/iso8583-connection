@@ -38,12 +38,18 @@ import (
 )
 ```
 
-The [`server`](server) subpackage is a small ISO 8583 TCP server that accepts connections and handles inbound messages. It is useful for tests and local examples.
+The [`server`](server) subpackage is a small ISO 8583 TCP server that accepts connections and handles inbound messages. It is for tests, local examples and simulators, not for production traffic. See [Server](#server).
 
 A runnable client and server that exchange an 0800/0810 pair lives in [`examples/echo`](examples/echo):
 
 ```
 go run ./examples/echo
+```
+
+A runnable client and server with sign-on, echo test, idle timeout and shutdown lives in [`examples/server`](examples/server):
+
+```
+go run ./examples/server
 ```
 
 ## Message length helpers and specs
@@ -73,21 +79,67 @@ func writeMessageLength(w io.Writer, length int) (int, error) {
 
 The same helpers are exported as `examples.ReadMessageLength` and `examples.WriteMessageLength`.
 
+## Network management messages and field 70
+
+`specs.Spec87ASCII` does not define field 70 (network management information code). If you set it on a message, `Field` returns an error:
+
+```
+getting or creating field 70: creating field 70: field 70 is not defined in the spec
+```
+
+Always check the error that `Field` returns. Do not use `_ = message.Field(70, "001")`, because the message then goes to the network without the field.
+
+To use field 70, make a copy of the spec fields and add the field. Field 70 is three digits, such as `001` (sign-on), `002` (sign-off) and `301` (echo test). A fixed length string keeps the leading zeros. A numeric field with left padding returns `1` and not `001` from `GetString(70)`.
+
+```go
+import (
+	"maps"
+
+	"github.com/moov-io/iso8583/encoding"
+	"github.com/moov-io/iso8583/field"
+	"github.com/moov-io/iso8583/prefix"
+)
+
+fields := maps.Clone(specs.Spec87ASCII.Fields)
+fields[70] = field.NewString(&field.Spec{
+	Length:      3,
+	Description: "Network Management Information Code",
+	Enc:         encoding.ASCII,
+	Pref:        prefix.ASCII.Fixed,
+})
+
+spec := &iso8583.MessageSpec{
+	Name:   "ISO 8583 v1987 ASCII with field 70",
+	Fields: fields,
+}
+
+signOn := iso8583.NewMessage(spec)
+signOn.MTI("0800")
+if err := signOn.Field(11, "000001"); err != nil {
+	// handle error
+}
+if err := signOn.Field(70, "001"); err != nil {
+	// handle error
+}
+```
+
+Use the new `spec` in `connection.New` and `server.New`, on both sides of the connection. This changes only your copy. [`examples/server`](examples/server) uses this code.
+
 ## Configuration
 
 The following `connection.Option` values are supported (see `options.go`). Defaults come from `GetDefaultOptions()`.
 
 * `ConnectTimeout` - timeout for establishing a new connection (default 10s)
 * `SendTimeout` - timeout for a `Send` operation (default 30s)
-* `IdleTime` - period of inactivity (no messages sent) after which a ping message will be sent to the server (default 5s)
-* `ReadTimeout` - period of time to wait between reads before calling `ReadTimeoutHandler` (default 60s)
+* `IdleTime` - period of inactivity (no messages sent) after which `PingHandler` is called (default 5s). The package does not send a ping itself: if `PingHandler` is not set, nothing happens when the idle time passes.
+* `ReadTimeout` - period of time to wait between reads before calling `ReadTimeoutHandler` (default 60s). The timer starts again after each call, so `ReadTimeoutHandler` is called every `ReadTimeout` while the connection is idle, unless the handler closes the connection.
 * `PingHandler` - called when no message was sent during idle time. It should be safe for concurrent use.
 * `InboundMessageHandler` - called when a message from the server is received and no matching request for the message was found. `InboundMessageHandler` must be safe to be called concurrently.
 * `ReadTimeoutHandler` - called when no messages have been received during specified `ReadTimeout` wait time. It should be safe for concurrent use.
 * `ConnectionClosedHandler` / `WithConnectionClosedHandler` - append a handler that is called when the connection is closed by us, by the server, or after network read/write errors that led to connection closure. Handlers are stored on the `ConnectionClosedHandlers` field and each is invoked in its own goroutine. `ConnectionClosedHandler` is a thin wrapper around `WithConnectionClosedHandler`; neither is deprecated. `WithConnectionClosedHandler` is the name used internally (for example by `Pool`).
 * `ConnectionEstablishedHandler` - called asynchronously after the connection is considered established (after a successful `OnConnect` or `OnConnectCtx`)
-* `WithConnectionFailedHandler` - append a handler called only when a connection fails due to network issues (connection refused, reset by peer, etc.). Each handler runs in its own goroutine.
-* `ErrorHandler` - is called with the error when connection fails to perform some operation. In some cases instance of a `SafeError` will be passed to prevent data leaks ([details](https://github.com/moov-io/iso8583/pull/185))
+* `WithConnectionFailedHandler` - append a handler called only when a connection fails due to network issues (connection refused, reset by peer, etc.). Each handler runs in its own goroutine. A peer that closes the connection in a clean way also calls these handlers, with an error that wraps `io.EOF` (when your message length reader wraps the read error with `%w`). Use `errors.Is(err, io.EOF)` to ignore it.
+* `ErrorHandler` - is called with the error when connection fails to perform some operation. In some cases instance of a `SafeError` will be passed to prevent data leaks ([details](https://github.com/moov-io/iso8583/pull/185)). When the peer closes the connection in a clean way, the error wraps `io.EOF`. Use `errors.Is(err, io.EOF)` to tell this case from a real failure. This works when your message length reader returns or wraps the read error with `%w`. The helpers in `examples` do this.
 * `OnConnect` / `OnConnectCtx` - called synchronously when a connection is established (e.g. to send a sign-on message). Each must return `error`. If both are set, `OnConnectCtx` is used.
 * `OnClose` / `OnCloseCtx` - called synchronously before we manually close the connection (e.g. to send a sign-off message). Each must return `error`. If both are set, `OnCloseCtx` is used. These are not called when the peer or a network error closes the connection.
 * `ClientCert`, `RootCAs`, `SetTLSConfig` - configure TLS / mTLS
@@ -101,7 +153,10 @@ pingHandler := func(c *connection.Connection) {
 	// send ping/heartbeat message like this
 	ping := iso8583.NewMessage(specs.Spec87ASCII)
 	ping.MTI("0800")
-	_ = ping.Field(11, "000001")
+	if err := ping.Field(11, "000001"); err != nil {
+		// handle error
+		return
+	}
 	response, err := c.Send(ping)
 	// handle error
 	_ = response
@@ -118,7 +173,10 @@ inboundMessageHandler := func(c *connection.Connection, message *iso8583.Message
 		echo := iso8583.NewMessage(specs.Spec87ASCII)
 		echo.MTI("0810")
 		if stan, err := message.GetString(11); err == nil && stan != "" {
-			_ = echo.Field(11, stan)
+			if err := echo.Field(11, stan); err != nil {
+				// handle error
+				return
+			}
 		}
 		err := c.Reply(echo)
 		// handle error
@@ -269,6 +327,64 @@ c, err := connection.New(addr, specs.Spec87ASCII, readMessageLength, writeMessag
 ```
 
 The same generator is used when an inbound message arrives, so late responses and unmatched messages can be correlated the same way.
+
+## Server
+
+The `server` package is a small ISO 8583 server. It is for tests, local examples and simulators (for example the [iso8583-test-harness](https://github.com/moov-io/iso8583-test-harness)), not for production traffic. For a runnable example with sign-on, echo test, idle timeout and shutdown, see [`examples/server`](examples/server).
+
+```go
+srv := server.New(spec, readMessageLength, writeMessageLength,
+	// handle each inbound message
+	connection.InboundMessageHandler(func(c *connection.Connection, message *iso8583.Message) {
+		message.MTI("0810")
+		if err := c.Reply(message); err != nil {
+			// handle error
+		}
+	}),
+	// find idle connections
+	connection.ReadTimeout(30*time.Second),
+	connection.ReadTimeoutHandler(func(c *connection.Connection) {
+		c.Close()
+	}),
+	// errors of each connection
+	connection.ErrorHandler(func(err error) {
+		if errors.Is(err, io.EOF) {
+			return // the peer closed the connection
+		}
+		// handle error
+	}),
+)
+
+// "127.0.0.1:0" (or "127.0.0.1:") lets the system choose a free port
+if err := srv.Start("127.0.0.1:0"); err != nil {
+	// handle error
+}
+defer srv.Close()
+
+// read the address of the listener, for example to connect a client
+addr := srv.Addr
+```
+
+* `server.New` - the options you pass to it (`connection.Option`) apply to each connection that the server accepts. Use `connection.InboundMessageHandler` to handle messages and `c.Reply` to send a response. If you do not set `InboundMessageHandler`, the server does not reply, and the client gets a send timeout.
+* `Start` - listens and accepts connections in the background. `Start` with port `0` chooses a free port. Read it from `srv.Addr` after `Start` returns.
+* Idle timeout - set `connection.ReadTimeout` and `connection.ReadTimeoutHandler`, and call `c.Close()` in the handler. Without a handler, nothing happens when the timeout passes. With a handler that does not close the connection, the handler is called every `ReadTimeout`.
+* `AddConnectionHandler` - the handler gets the raw `net.Conn` of each new connection, not a `*connection.Connection`. It runs in its own goroutine.
+* `SetOptions` with `server.WithConnectionFactory` - makes the connection from the `net.Conn` yourself, for example to use other options for some connections.
+* `SetOptions` with `server.WithErrorHandler` - gets the errors of the server, such as an error from the connection factory. The errors of a connection go to `connection.ErrorHandler`.
+* A peer that closes its connection in a clean way is reported to `connection.ErrorHandler` and to the connection failed handlers as an error that wraps `io.EOF`. Use `errors.Is(err, io.EOF)` to ignore it.
+
+### Closing the server
+
+`Close` closes the listener and then closes each open connection. It does not drain:
+
+* For each connection, `Close` waits for the `Send` and `Reply` calls that are in progress and runs the `OnClose` option (if you set it) before it closes the connection. This can block for some time, because `OnClose` can send a message.
+* `Close` does not wait for the handlers that already run. Each `InboundMessageHandler` call runs in its own goroutine. When such a handler calls `c.Reply` after the connection is closed, `Reply` returns `connection.ErrConnectionClosed` and the peer does not get the reply.
+* If a connection is already closing (for example, because your code called `Close` on it), `Server.Close` does not wait for that connection to finish.
+* `Close` has no context and no timeout.
+* Do not call `Close` from a handler added with `WithErrorHandler`. The call does not return.
+* The connection closed handlers run in their own goroutines, so they can run after `Close` returns.
+
+To be sure that each request has a response, stop the clients first, wait until each client has received its responses, and then call `Close`. Calling `Close` more than once is safe.
 
 ## Connection `Pool`
 
