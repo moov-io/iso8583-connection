@@ -19,6 +19,12 @@ import (
 var (
 	ErrConnectionClosed = errors.New("connection closed")
 	ErrSendTimeout      = errors.New("message send timeout")
+
+	// ErrRequestHasResult is returned by RejectMessage when the request is
+	// still pending but a result is already waiting for Send, such as a
+	// write error or a closed connection. A request that was rejected is no
+	// longer pending, so rejecting it again returns the not-found error.
+	ErrRequestHasResult = errors.New("request already has a result")
 )
 
 // RejectedMessageError is returned to the `Send` method caller when message is rejected.
@@ -285,7 +291,7 @@ func (c *Connection) handleConnectionError(err error) {
 
 	c.pendingRequestsMu.Lock()
 	for _, resp := range c.respMap {
-		resp.errCh <- ErrConnectionClosed
+		deliverErr(resp.errCh, ErrConnectionClosed)
 	}
 	c.pendingRequestsMu.Unlock()
 
@@ -296,7 +302,7 @@ func (c *Connection) handleConnectionError(err error) {
 		for {
 			select {
 			case req := <-c.requestsCh:
-				req.errCh <- ErrConnectionClosed
+				deliverErr(req.errCh, ErrConnectionClosed)
 			case <-c.done:
 				return
 			}
@@ -414,6 +420,11 @@ type request struct {
 
 	// channel to receive error that may happen down the road
 	errCh chan error
+
+	// finished is set by Send, under pendingRequestsMu, once it has its
+	// result. The write loop adds the request to respMap only while it is
+	// not set, so a request is never added after Send has returned.
+	finished *bool
 }
 
 type response struct {
@@ -470,8 +481,9 @@ func (c *Connection) Send(message *iso8583.Message, options ...Option) (*iso8583
 	req := request{
 		message:   message,
 		requestID: reqID,
-		replyCh:   make(chan *iso8583.Message),
-		errCh:     make(chan error),
+		replyCh:   make(chan *iso8583.Message, 1),
+		errCh:     make(chan error, 1),
+		finished:  new(bool),
 	}
 
 	var resp *iso8583.Message
@@ -481,29 +493,53 @@ func (c *Connection) Send(message *iso8583.Message, options ...Option) (*iso8583
 	sendTimeoutTimer := time.NewTimer(sendTimeout)
 	defer sendTimeoutTimer.Stop()
 
+	timedOut := false
+
 	select {
 	case resp = <-req.replyCh:
 	case err = <-req.errCh:
 	case <-sendTimeoutTimer.C:
 		err = ErrSendTimeout
-		// reply can still be sent after SendTimeout received.
-		// if we have InboundMessageHandler set, then we want reply
-		// to be handled by it.
-		defer func() {
-			select {
-			case resp := <-req.replyCh:
-				if c.Opts.InboundMessageHandler != nil {
-					go c.Opts.InboundMessageHandler(c, resp)
-				}
-			default:
-				return
-			}
-		}()
+		timedOut = true
 	}
 
+	// handleResponse delivers replies, and RejectMessage queues rejections,
+	// while holding pendingRequestsMu, so once the request is removed under
+	// the same lock nothing more can be delivered to it, and whatever was
+	// delivered before is in replyCh or errCh. Marking it finished stops the
+	// write loop from adding it later.
 	c.pendingRequestsMu.Lock()
+	*req.finished = true
 	delete(c.respMap, req.requestID)
 	c.pendingRequestsMu.Unlock()
+
+	// A rejection queued after Send took its result (a timeout, or an error
+	// such as a closed connection that freed errCh) is returned instead,
+	// as RejectMessage reported it delivered. After a timeout, any other
+	// queued error, such as a write error, is returned instead too.
+	if err != nil {
+		select {
+		case queued := <-req.errCh:
+			var rejected *RejectedMessageError
+			if timedOut || errors.As(queued, &rejected) {
+				err = queued
+			}
+		default:
+		}
+	}
+
+	// reply can still be received together with SendTimeout or another
+	// error. If we have InboundMessageHandler set, then we want reply to be
+	// handled by it.
+	if err != nil {
+		select {
+		case reply := <-req.replyCh:
+			if c.Opts.InboundMessageHandler != nil {
+				go c.Opts.InboundMessageHandler(c, reply)
+			}
+		default:
+		}
+	}
 
 	return resp, err
 }
@@ -556,7 +592,7 @@ func (c *Connection) Reply(message *iso8583.Message) error {
 
 	req := request{
 		message: message,
-		errCh:   make(chan error),
+		errCh:   make(chan error, 1),
 	}
 
 	c.requestsCh <- req
@@ -621,12 +657,17 @@ func (c *Connection) writeLoop() {
 
 		select {
 		case req := <-c.requestsCh:
-			// if it's a request message, not a response
+			// if it's a request message, not a response, and Send is still
+			// waiting for its result. A request whose Send has already
+			// returned is not added, so a reply to it is handled as
+			// unmatched.
 			if req.replyCh != nil {
 				c.pendingRequestsMu.Lock()
-				c.respMap[req.requestID] = response{
-					replyCh: req.replyCh,
-					errCh:   req.errCh,
+				if !*req.finished {
+					c.respMap[req.requestID] = response{
+						replyCh: req.replyCh,
+						errCh:   req.errCh,
+					}
 				}
 				c.pendingRequestsMu.Unlock()
 			}
@@ -641,7 +682,7 @@ func (c *Connection) writeLoop() {
 					// We don't set all type of errors to errCh as this case is handled
 					// by handleConnectionError(err) which sends the same error to all
 					// pending requests, including this one
-					req.errCh <- err
+					deliverErr(req.errCh, err)
 
 					err = nil
 
@@ -657,7 +698,7 @@ func (c *Connection) writeLoop() {
 			// or send timeout. Regular requests waits for responses
 			// to be received to their replyCh channel.
 			if req.replyCh == nil {
-				req.errCh <- nil
+				deliverErr(req.errCh, nil)
 			}
 
 		case dw := <-c.directWriteCh:
@@ -784,14 +825,28 @@ func (c *Connection) handleResponse(message *iso8583.Message) {
 			return
 		}
 
-		// send response message to the reply channel
+		// send response message to the reply channel. Lookup and delivery
+		// happen under the same lock Send uses to remove the request, so
+		// the reply is never lost. The request is removed when its reply is
+		// delivered, so a second reply with the same ID is handled as
+		// unmatched below.
 		c.pendingRequestsMu.Lock()
-		response, found := c.respMap[reqID]
+		delivered := false
+		if response, found := c.respMap[reqID]; found {
+			select {
+			case response.replyCh <- message:
+				delete(c.respMap, reqID)
+				delivered = true
+			default:
+			}
+		}
 		c.pendingRequestsMu.Unlock()
 
-		if found {
-			response.replyCh <- message
-		} else if c.Opts.InboundMessageHandler != nil {
+		if delivered {
+			return
+		}
+
+		if c.Opts.InboundMessageHandler != nil {
 			go c.Opts.InboundMessageHandler(c, message)
 		} else {
 			c.handleError(fmt.Errorf("can't find request for ID: %s", reqID))
@@ -831,6 +886,20 @@ func (c *Connection) Addr() string {
 // possible to return response to the caller. In such cases,
 // RejectedMessageError is returned.  It's up to the implementation to decide
 // when to call RejectMessage and when to return RejectedMessageError.
+//
+// When RejectMessage returns nil, Send returns the RejectedMessageError. It
+// returns ErrRequestHasResult when another result is already waiting for
+// Send, and an error when no pending request has the message's ID, which
+// includes a request that was already rejected or has returned.
+//
+// RejectMessage finds the request by ID alone. A reply that is handled as
+// unmatched, such as a second reply to the same request, reaches
+// InboundMessageHandler asynchronously, possibly after a later Send has
+// registered the same ID; rejecting that reply would reject the later
+// request. Do not reuse a request ID on a connection while replies or
+// InboundMessageHandler calls for an earlier request with that ID may still
+// arrive, or check that the message belongs to the pending request before
+// rejecting it.
 func (c *Connection) RejectMessage(rejectedMessage *iso8583.Message, rejectionError error) error {
 	reqID, err := c.Opts.RequestIDGenerator.GenerateRequestID(rejectedMessage)
 	if err != nil {
@@ -839,13 +908,22 @@ func (c *Connection) RejectMessage(rejectedMessage *iso8583.Message, rejectionEr
 
 	c.pendingRequestsMu.Lock()
 	response, found := c.respMap[reqID]
+	delivered := found && deliverErr(response.errCh, &RejectedMessageError{Err: rejectionError})
+	// Once rejected, the request is removed under the same lock, so a reply
+	// that arrives later is handled as unmatched, like any other late reply,
+	// and Send can only return the rejection.
+	if delivered {
+		delete(c.respMap, reqID)
+	}
 	c.pendingRequestsMu.Unlock()
 
 	if !found {
 		return fmt.Errorf("can't find response for ID: %s", reqID)
 	}
 
-	response.errCh <- &RejectedMessageError{Err: rejectionError}
+	if !delivered {
+		return fmt.Errorf("rejecting request with ID %s: %w", reqID, ErrRequestHasResult)
+	}
 
 	return nil
 }
@@ -863,4 +941,15 @@ func (c *Connection) isAlive() bool {
 	defer c.mutex.Unlock()
 
 	return !c.closing
+}
+
+// deliverErr sends err to the buffered error channel of a request without
+// blocking. It returns false if the channel already holds a result.
+func deliverErr(errCh chan error, err error) bool {
+	select {
+	case errCh <- err:
+		return true
+	default:
+		return false
+	}
 }
