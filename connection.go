@@ -149,6 +149,13 @@ func NewFrom(
 
 	c.conn = conn
 
+	// use the remote address of the peer, when the transport has one
+	if ra, ok := conn.(interface{ RemoteAddr() net.Addr }); ok {
+		if addr := ra.RemoteAddr(); addr != nil {
+			c.addr = addr.String()
+		}
+	}
+
 	c.run()
 	return c, nil
 }
@@ -799,6 +806,13 @@ func (c *Connection) handleResponse(message *iso8583.Message) {
 	} else {
 		if c.Opts.InboundMessageHandler != nil {
 			go c.Opts.InboundMessageHandler(c, message)
+		} else {
+			// nobody can handle this message, so report that we drop it
+			mti, err := message.GetMTI()
+			if err != nil {
+				mti = "unknown"
+			}
+			c.handleError(fmt.Errorf("no inbound message handler is set: dropped message with MTI %q", mti))
 		}
 	}
 }
@@ -818,7 +832,11 @@ func (c *Connection) Status() Status {
 	return c.status
 }
 
-// Addr returns the remote address of the connection
+// Addr returns the remote address of the connection. For a connection created
+// with New, this is the address given to New. For a connection created with
+// NewFrom (for example on the server side), this is the remote address of the
+// underlying connection, or an empty string if the connection has no remote
+// address.
 func (c *Connection) Addr() string {
 	return c.addr
 }

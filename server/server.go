@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -104,22 +105,43 @@ func (s *Server) AddConnectionHandler(h ConnectHandler) {
 	s.connectHandlers = append(s.connectHandlers, h)
 }
 
+// Start listens on addr and accepts connections in the background. Use
+// "127.0.0.1:0" (or "127.0.0.1:") to let the system choose a free port. After
+// Start returns, the address of the listener is in the Addr field.
+//
+// Start returns an error if the server is already started or is closed. A
+// server can not start again after Close. If the listener fails, the server
+// reports the error to the error handlers, and Start can run again, which sets
+// a new Addr. Read Addr only after Start returns.
 func (s *Server) Start(addr string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.isClosed {
+		return errors.New("server is closed")
+	}
+	if s.ln != nil {
+		return errors.New("server is already started")
+	}
+
 	// create connection factory
-	if s.connectionFactory == nil {
-		connFactory, err := defaultServerConnectionFactory(s.spec, s.readMessageLength, s.writeMessageLength, s.connectionOpts...)
+	connectionFactory := s.connectionFactory
+	if connectionFactory == nil {
+		f, err := defaultServerConnectionFactory(s.spec, s.readMessageLength, s.writeMessageLength, s.connectionOpts...)
 		if err != nil {
 			return fmt.Errorf("creating default server connection factory: %w", err)
 		}
 
-		s.connectionFactory = connFactory
+		connectionFactory = f
 	}
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	// Store address and listener information for later
+
+	// Store the factory, address and listener information for later
+	s.connectionFactory = connectionFactory
 	s.Addr = ln.Addr().String()
 	s.ln = ln
 
@@ -137,6 +159,15 @@ func (s *Server) Start(addr string) error {
 				case <-s.closeCh:
 					return
 				default:
+					// The listener does not work any more. Release it, so
+					// Start can run again.
+					s.mu.Lock()
+					if s.ln == ln {
+						s.ln = nil
+					}
+					s.mu.Unlock()
+					ln.Close()
+
 					// TODO: better handle errors
 					s.handleError(err)
 					return
@@ -162,7 +193,7 @@ func (s *Server) Start(addr string) error {
 				}
 				s.mu.Unlock()
 
-				err := s.handleConnection(conn)
+				err := s.handleConnection(conn, connectionFactory)
 				if err != nil {
 					s.handleError(err)
 				}
@@ -193,8 +224,8 @@ func (s *Server) Close() {
 	s.wg.Wait()
 }
 
-func (s *Server) handleConnection(conn net.Conn) error {
-	c, err := s.connectionFactory(conn)
+func (s *Server) handleConnection(conn net.Conn, connectionFactory ServerConnectionFactoryFunc) error {
+	c, err := connectionFactory(conn)
 	if err != nil {
 		return fmt.Errorf("creating connection using factory: %w", err)
 	}
@@ -212,10 +243,14 @@ func (s *Server) handleConnection(conn net.Conn) error {
 }
 
 func (s *Server) handleError(err error) {
+	// copy the handlers and call them without the lock, so a handler can
+	// call Start
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	handlers := make([]ErrorHandler, len(s.errorHandlers))
+	copy(handlers, s.errorHandlers)
+	s.mu.Unlock()
 
-	for _, h := range s.errorHandlers {
+	for _, h := range handlers {
 		h(err)
 	}
 }
