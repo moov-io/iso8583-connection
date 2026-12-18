@@ -891,6 +891,15 @@ func (c *Connection) Addr() string {
 // returns ErrRequestHasResult when another result is already waiting for
 // Send, and an error when no pending request has the message's ID, which
 // includes a request that was already rejected or has returned.
+//
+// RejectMessage finds the request by ID alone. A reply that is handled as
+// unmatched, such as a second reply to the same request, reaches
+// InboundMessageHandler asynchronously, possibly after a later Send has
+// registered the same ID; rejecting that reply would reject the later
+// request. Do not reuse a request ID on a connection while replies or
+// InboundMessageHandler calls for an earlier request with that ID may still
+// arrive, or check that the message belongs to the pending request before
+// rejecting it.
 func (c *Connection) RejectMessage(rejectedMessage *iso8583.Message, rejectionError error) error {
 	reqID, err := c.Opts.RequestIDGenerator.GenerateRequestID(rejectedMessage)
 	if err != nil {
