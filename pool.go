@@ -96,7 +96,8 @@ func (p *Pool) ConnectCtx(ctx context.Context) error {
 	for _, addr := range p.Addrs {
 		conn, err := p.Factory(addr)
 		if err != nil {
-			return fmt.Errorf("creating connection for %s: %w", addr, err)
+			connectErr = fmt.Errorf("creating connection for %s: %w", addr, err)
+			return connectErr
 		}
 
 		// set own handler when connection is closed
