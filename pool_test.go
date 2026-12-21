@@ -385,3 +385,78 @@ func TestPool(t *testing.T) {
 		require.True(t, pool.IsDegraded())
 	})
 }
+
+func TestPool_Connect_ClosesPoolWhenFactoryFails(t *testing.T) {
+	server, err := NewTestServer()
+	require.NoError(t, err)
+	defer server.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	unreachableAddr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	const failingAddr = "factory-fails"
+
+	var (
+		established  *connection.Connection
+		factoryCalls atomic.Int32
+	)
+
+	factory := func(addr string) (*connection.Connection, error) {
+		factoryCalls.Add(1)
+
+		if addr == failingAddr {
+			return nil, fmt.Errorf("factory error")
+		}
+
+		c, err := connection.New(
+			addr,
+			testSpec,
+			readMessageLength,
+			writeMessageLength,
+			connection.ConnectTimeout(100*time.Millisecond),
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		if addr == server.Addr {
+			established = c
+		}
+
+		return c, nil
+	}
+
+	pool, err := connection.NewPool(
+		factory,
+		[]string{unreachableAddr, server.Addr, failingAddr},
+		connection.PoolMinConnections(1),
+		connection.PoolReconnectWait(10*time.Millisecond),
+	)
+	require.NoError(t, err)
+
+	err = pool.Connect()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "creating connection for factory-fails: factory error")
+
+	select {
+	case <-pool.Done():
+	default:
+		t.Fatal("pool should be closed when Connect fails")
+	}
+
+	_, err = pool.Get()
+	require.ErrorIs(t, err, connection.ErrPoolClosed)
+
+	require.NotNil(t, established)
+	select {
+	case <-established.Done():
+	default:
+		t.Fatal("connection established before the failure should be closed")
+	}
+
+	callsAfterConnect := factoryCalls.Load()
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, callsAfterConnect, factoryCalls.Load(), "reconnect goroutines should be stopped")
+}
