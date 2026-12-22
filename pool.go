@@ -159,7 +159,7 @@ func (p *Pool) Get() (*Connection, error) {
 
 	n := atomic.AddUint32(&p.connIndex, 1)
 
-	return conns[(int(n)-1)%len(conns)], nil
+	return conns[uint(n-1)%uint(len(conns))], nil
 }
 
 // when connection is closed, remove it from the pool of connections and start
