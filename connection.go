@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	ErrConnectionClosed = errors.New("connection closed")
-	ErrSendTimeout      = errors.New("message send timeout")
+	ErrConnectionClosed   = errors.New("connection closed")
+	ErrSendTimeout        = errors.New("message send timeout")
+	ErrDuplicateRequestID = errors.New("duplicate request ID")
 )
 
 // RejectedMessageError is returned to the `Send` method caller when message is rejected.
@@ -63,13 +64,14 @@ type directWrite struct {
 // Connection represents an ISO 8583 Connection. Connection may be used
 // by multiple goroutines simultaneously.
 type Connection struct {
-	addr           string
-	Opts           Options
-	conn           io.ReadWriteCloser
-	requestsCh     chan request
-	readResponseCh chan *iso8583.Message
-	directWriteCh  chan directWrite
-	done           chan struct{}
+	addr          string
+	Opts          Options
+	conn          io.ReadWriteCloser
+	requestsCh    chan *request
+	readActivity  chan struct{}
+	directWriteCh chan directWrite
+	failed        chan struct{}
+	done          chan struct{}
 
 	// spec that will be used to unpack received messages
 	spec *iso8583.MessageSpec
@@ -82,14 +84,14 @@ type Connection struct {
 	// writes message length header into the connection
 	writeMessageLength MessageLengthWriter
 
-	pendingRequestsMu sync.Mutex
-	respMap           map[string]response
-
-	// WaitGroup to wait for all Send calls to finish
+	// Wait for Send and Reply calls to finish before closing the transport.
 	wg sync.WaitGroup
 
-	// to protect following: closeInitiated, closing, status
+	// Serialize failure, request completion and changes to the fields below.
+	// No network I/O or application callbacks run under this lock.
 	mutex sync.Mutex
+	// A nil entry reserves an unresolved ID without retaining the message.
+	respMap map[string]*request
 
 	// graceful close has been initiated; prevents repeated OnClose calls
 	closeInitiated bool
@@ -121,11 +123,12 @@ func New(
 	return &Connection{
 		addr:               addr,
 		Opts:               opts,
-		requestsCh:         make(chan request),
-		readResponseCh:     make(chan *iso8583.Message),
+		requestsCh:         make(chan *request),
+		readActivity:       make(chan struct{}),
 		directWriteCh:      make(chan directWrite),
+		failed:             make(chan struct{}),
 		done:               make(chan struct{}),
-		respMap:            make(map[string]response),
+		respMap:            make(map[string]*request),
 		spec:               spec,
 		readMessageLength:  mlReader,
 		writeMessageLength: mlWriter,
@@ -245,7 +248,7 @@ func (c *Connection) Write(p []byte) (int, error) {
 func (c *Connection) run() {
 	go c.writeLoop()
 	go c.readLoop()
-	go c.readResponseLoop()
+	go c.readTimeoutLoop()
 }
 
 // handleError is used to track errors that happen during message reading or writing
@@ -266,9 +269,19 @@ func (c *Connection) handleError(err error) {
 
 // when connection fails it cleans up all the things
 func (c *Connection) handleConnectionError(err error) {
-	// lock to check and update `closing`
+	if err == nil {
+		return
+	}
+
+	// Wake both queued and in-flight calls, even if graceful shutdown is
+	// already waiting for them. Done cannot close until those calls return.
 	c.mutex.Lock()
-	if err == nil || c.closing {
+	select {
+	case <-c.failed:
+	default:
+		close(c.failed)
+	}
+	if c.closing {
 		c.mutex.Unlock()
 		return
 	}
@@ -283,27 +296,6 @@ func (c *Connection) handleConnectionError(err error) {
 		}
 	}
 
-	c.pendingRequestsMu.Lock()
-	for _, resp := range c.respMap {
-		resp.errCh <- ErrConnectionClosed
-	}
-	c.pendingRequestsMu.Unlock()
-
-	// Drain requestsCh in background (will stop when c.done closes - which will happen
-	// when no more requests are sent to the connection). All requests will receive
-	// ErrConnectionClosed error.
-	go func() {
-		for {
-			select {
-			case req := <-c.requestsCh:
-				req.errCh <- ErrConnectionClosed
-			case <-c.done:
-				return
-			}
-		}
-	}()
-
-	// close everything else we close normally
 	c.close()
 }
 
@@ -311,6 +303,9 @@ func (c *Connection) close() error {
 	// wait for all requests to complete before closing the connection
 	c.wg.Wait()
 
+	c.mutex.Lock()
+	c.respMap = nil // release IDs for which the peer never replied
+	c.mutex.Unlock()
 	close(c.done)
 
 	if c.conn != nil {
@@ -355,8 +350,14 @@ func (c *Connection) Close() error {
 	return c.CloseCtx(context.Background())
 }
 
-// CloseCtx waits for pending requests to complete and then closes network
-// connection with ISO 8583 server
+// CloseCtx starts graceful shutdown and passes ctx to OnCloseCtx if set.
+// If shutdown has already started, CloseCtx returns nil immediately.
+//
+// During graceful shutdown, canceling ctx does not interrupt the wait for
+// pending Send and Reply calls. CloseCtx may return nil after the deadline.
+// If a concurrent connection failure takes over shutdown, canceling ctx can
+// interrupt the wait for Done without stopping shutdown. In that case,
+// CloseCtx returns an error wrapping ctx.Err().
 func (c *Connection) CloseCtx(ctx context.Context) error {
 	c.mutex.Lock()
 	// if we are closing already, just return
@@ -401,33 +402,125 @@ func (c *Connection) Done() <-chan struct{} {
 	return c.done
 }
 
-// request represents request to the ISO 8583 server
 type request struct {
-	// message to send
-	message *iso8583.Message
-
-	// ID of the request (based on STAN, RRN, etc.)
+	message   *iso8583.Message
 	requestID string
+	isReply   bool
+	deadline  time.Time
+	done      chan struct{}
 
-	// channel to receive reply from the server
-	replyCh chan *iso8583.Message
-
-	// channel to receive error that may happen down the road
-	errCh chan error
+	// Protected by Connection.mutex until done closes. Only the writer
+	// can make a reserved ID eligible to receive a response.
+	active bool
+	reply  *iso8583.Message
+	err    error
 }
 
-type response struct {
-	// channel to receive reply from the server
-	replyCh chan *iso8583.Message
+// The caller may not have processed its timer or the failure signal yet.
+// Check both before starting a write or accepting a result.
+func (c *Connection) requestError(req *request) error {
+	if !time.Now().Before(req.deadline) {
+		return ErrSendTimeout
+	}
+	select {
+	case <-c.failed:
+		return ErrConnectionClosed
+	default:
+		return nil
+	}
+}
 
-	// channel to receive error that may happen down the road
-	errCh chan error
+// finishLocked publishes exactly one result without waiting for the caller.
+// It returns false if the result was too late. The caller must hold c.mutex.
+func (c *Connection) finishLocked(req *request, reply *iso8583.Message, err error, byID bool) bool {
+	select {
+	case <-req.done:
+		return false
+	default:
+	}
+	stopErr := c.requestError(req)
+	if !req.isReply {
+		// Only a matching reply (even a late one) or a successful rejection
+		// resolves a started write. A local error cannot rule out a reply.
+		resolved := reply != nil || (byID && stopErr == nil)
+		if req.active && !resolved {
+			c.respMap[req.requestID] = nil
+		} else {
+			delete(c.respMap, req.requestID)
+		}
+	}
+	defer close(req.done)
+	if stopErr != nil {
+		req.err = stopErr
+		return false
+	}
+	req.reply, req.err = reply, err
+	return true
+}
+
+func (c *Connection) finish(req *request, err error) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.finishLocked(req, nil, err, false)
+}
+
+func (c *Connection) finishByID(id string, reply *iso8583.Message, err error) bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	req := c.respMap[id]
+	if req == nil {
+		// Only a real reply consumes the reservation, not RejectMessage.
+		if reply != nil {
+			delete(c.respMap, id)
+		}
+		return false
+	}
+	if !req.active {
+		return false
+	}
+	return c.finishLocked(req, reply, err, true)
+}
+
+func (c *Connection) send(req *request, timeout time.Duration) (*iso8583.Message, error) {
+	req.done = make(chan struct{})
+	req.deadline = time.Now().Add(timeout)
+	if !req.isReply {
+		c.mutex.Lock()
+		if _, found := c.respMap[req.requestID]; found {
+			c.mutex.Unlock()
+			return nil, ErrDuplicateRequestID
+		}
+		c.respMap[req.requestID] = req
+		c.mutex.Unlock()
+	}
+
+	// The same deadline covers waiting for the writer and for the result.
+	timer := time.NewTimer(time.Until(req.deadline))
+	defer timer.Stop()
+	queue := c.requestsCh
+	for {
+		select {
+		case queue <- req:
+			queue = nil // disable the send case after handing off to the writer
+			continue
+		case <-req.done:
+		case <-timer.C:
+			c.finish(req, ErrSendTimeout)
+		case <-c.failed:
+			c.finish(req, ErrConnectionClosed)
+		}
+		return req.reply, req.err
+	}
 }
 
 // Send sends message and waits for the response. You can pass optional
 // parameters to the Send method using functional options pattern. Currently,
 // only SendTimeout option is supported. Using it, you can set specific send
-// timeout value for the `Send` method call.
+// timeout value for the `Send` method call. Send returns ErrDuplicateRequestID
+// without writing if the ID is already pending on this connection. After a
+// write starts, a timeout or writer PackError keeps the ID reserved until a
+// reply arrives or the connection closes. Queue timeouts and errors from the
+// built-in message.Pack do not reserve the ID.
 // Example:
 //
 //	conn.Send(msg, connection.SendTimeout(5 * time.Second))
@@ -467,66 +560,34 @@ func (c *Connection) Send(message *iso8583.Message, options ...Option) (*iso8583
 		return nil, fmt.Errorf("creating request ID: %w", err)
 	}
 
-	req := request{
-		message:   message,
-		requestID: reqID,
-		replyCh:   make(chan *iso8583.Message),
-		errCh:     make(chan error),
-	}
-
-	var resp *iso8583.Message
-
-	c.requestsCh <- req
-
-	sendTimeoutTimer := time.NewTimer(sendTimeout)
-	defer sendTimeoutTimer.Stop()
-
-	select {
-	case resp = <-req.replyCh:
-	case err = <-req.errCh:
-	case <-sendTimeoutTimer.C:
-		err = ErrSendTimeout
-		// reply can still be sent after SendTimeout received.
-		// if we have InboundMessageHandler set, then we want reply
-		// to be handled by it.
-		defer func() {
-			select {
-			case resp := <-req.replyCh:
-				if c.Opts.InboundMessageHandler != nil {
-					go c.Opts.InboundMessageHandler(c, resp)
-				}
-			default:
-				return
-			}
-		}()
-	}
-
-	c.pendingRequestsMu.Lock()
-	delete(c.respMap, req.requestID)
-	c.pendingRequestsMu.Unlock()
-
-	return resp, err
+	return c.send(&request{message: message, requestID: reqID}, sendTimeout)
 }
 
-func (c *Connection) writeMessage(message *iso8583.Message) error {
-	if c.Opts.MessageWriter != nil {
-		err := c.Opts.MessageWriter.WriteMessage(c.conn, message)
+func (c *Connection) writeMessage(req *request) error {
+	writer := c.Opts.MessageWriter
+	var packed []byte
+	if writer == nil {
+		var err error
+		packed, err = req.message.Pack()
 		if err != nil {
+			return fmt.Errorf("packing message: %w", err)
+		}
+	}
+
+	// Only the built-in Pack above is known to precede all I/O. A custom
+	// writer may return a PackError even after sending the entire frame.
+	if !c.startWrite(req) {
+		return nil
+	}
+	if writer != nil {
+		if err := writer.WriteMessage(c.conn, req.message); err != nil {
 			return fmt.Errorf("writing message: %w", err)
 		}
-
 		return nil
 	}
 
-	// if no custom message writer is set, use default one
-
-	packed, err := message.Pack()
-	if err != nil {
-		return fmt.Errorf("packing message: %w", err)
-	}
-
 	// create header
-	_, err = c.writeMessageLength(c.conn, len(packed))
+	_, err := c.writeMessageLength(c.conn, len(packed))
 	if err != nil {
 		return fmt.Errorf("writing message length: %w", err)
 	}
@@ -539,9 +600,7 @@ func (c *Connection) writeMessage(message *iso8583.Message) error {
 	return nil
 }
 
-// Reply sends the message and does not wait for a reply to be received.
-// Any reply received for message send using Reply will be handled with
-// unmatchedMessageHandler
+// Reply waits for the write to finish but does not register a pending request.
 func (c *Connection) Reply(message *iso8583.Message) error {
 	c.mutex.Lock()
 	if c.closing {
@@ -554,24 +613,7 @@ func (c *Connection) Reply(message *iso8583.Message) error {
 	c.mutex.Unlock()
 	defer c.wg.Done()
 
-	req := request{
-		message: message,
-		errCh:   make(chan error),
-	}
-
-	c.requestsCh <- req
-
-	sendTimeoutTimer := time.NewTimer(c.Opts.SendTimeout)
-	defer sendTimeoutTimer.Stop()
-
-	var err error
-
-	select {
-	case err = <-req.errCh:
-	case <-sendTimeoutTimer.C:
-		err = ErrSendTimeout
-	}
-
+	_, err := c.send(&request{message: message, isReply: true}, c.Opts.SendTimeout)
 	return err
 }
 
@@ -587,13 +629,21 @@ const (
 	messageFunctionInstructionAcknowledgment  = "7"
 )
 
-func isResponse(message *iso8583.Message) bool {
-	if message == nil {
+func (c *Connection) isResponse(message *iso8583.Message) bool {
+	var mti string
+	var err error
+	if c.Opts.MTIPath == "" {
+		mti, err = message.GetMTI()
+	} else {
+		err = message.UnmarshalPath(c.Opts.MTIPath, &mti)
+		if err == nil && len(mti) != 4 {
+			err = fmt.Errorf("expected a four-digit MTI at %s", c.Opts.MTIPath)
+		}
+	}
+	if err != nil {
+		c.handleError(utils.NewSafeError(err, "failed to read message type indicator"))
 		return false
 	}
-
-	mti, _ := message.GetMTI()
-
 	if len(mti) < 4 {
 		return false
 	}
@@ -611,6 +661,17 @@ func isResponse(message *iso8583.Message) bool {
 	return false
 }
 
+// startWrite makes the ID matchable only if the caller is still waiting.
+func (c *Connection) startWrite(req *request) bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.requestError(req) != nil {
+		return false
+	}
+	req.active = true
+	return true
+}
+
 // writeLoop reads requests from the channel and writes request message into
 // the socket connection. It also sends message when idle time passes
 func (c *Connection) writeLoop() {
@@ -621,43 +682,22 @@ func (c *Connection) writeLoop() {
 
 		select {
 		case req := <-c.requestsCh:
-			// if it's a request message, not a response
-			if req.replyCh != nil {
-				c.pendingRequestsMu.Lock()
-				c.respMap[req.requestID] = response{
-					replyCh: req.replyCh,
-					errCh:   req.errCh,
-				}
-				c.pendingRequestsMu.Unlock()
+			if c.requestError(req) != nil {
+				break
 			}
 
-			err = c.writeMessage(req.message)
+			err = c.writeMessage(req)
 			if err != nil {
 				c.handleError(fmt.Errorf("writing message: %w", err))
 
 				var packErr *iso8583Errors.PackError
 				if errors.As(err, &packErr) {
-					// let caller know that the message was not sent because of pack error.
-					// We don't set all type of errors to errCh as this case is handled
-					// by handleConnectionError(err) which sends the same error to all
-					// pending requests, including this one
-					req.errCh <- err
-
+					// A pack error affects only this message, not the connection.
+					c.finish(req, err)
 					err = nil
-
-					// we can continue to write other messages
-					continue
 				}
-
-				break
-			}
-
-			// for replies (requests without replyCh) we just
-			// return nil to errCh as caller is waiting for error
-			// or send timeout. Regular requests waits for responses
-			// to be received to their replyCh channel.
-			if req.replyCh == nil {
-				req.errCh <- nil
+			} else if req.isReply {
+				c.finish(req, nil)
 			}
 
 		case dw := <-c.directWriteCh:
@@ -688,8 +728,8 @@ func (c *Connection) writeLoop() {
 	c.handleConnectionError(err)
 }
 
-// readLoop reads data from the socket (message length header and raw message)
-// and runs a goroutine to handle the message
+// readLoop matches complete messages in wire order before reading the next
+// frame or EOF. Application handlers still run asynchronously.
 func (c *Connection) readLoop() {
 	var outErr error
 
@@ -718,7 +758,14 @@ func (c *Connection) readLoop() {
 			continue
 		}
 
-		c.readResponseCh <- message
+		select {
+		case c.readActivity <- struct{}{}:
+		case <-c.done:
+			// A complete frame is still eligible for InboundMessageHandler.
+			c.handleResponse(message)
+			return
+		}
+		c.handleResponse(message)
 	}
 
 	c.handleConnectionError(outErr)
@@ -741,6 +788,11 @@ func (c *Connection) readMessage(r io.Reader) (*iso8583.Message, error) {
 	rawMessage := make([]byte, messageLength)
 	_, err = io.ReadFull(r, rawMessage)
 	if err != nil {
+		// The length header already started this frame, even if its entire
+		// payload is missing. Reserve EOF for a close between frames.
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, fmt.Errorf("failed to read message from connection: %w", err)
 	}
 
@@ -754,13 +806,12 @@ func (c *Connection) readMessage(r io.Reader) (*iso8583.Message, error) {
 	return message, nil
 }
 
-func (c *Connection) readResponseLoop() {
+func (c *Connection) readTimeoutLoop() {
 	for {
 		readTimeoutTimer := time.NewTimer(c.Opts.ReadTimeout)
 
 		select {
-		case mess := <-c.readResponseCh:
-			go c.handleResponse(mess)
+		case <-c.readActivity:
 		case <-readTimeoutTimer.C:
 			if c.Opts.ReadTimeoutHandler != nil {
 				go c.Opts.ReadTimeoutHandler(c)
@@ -774,32 +825,25 @@ func (c *Connection) readResponseLoop() {
 	}
 }
 
-// handleResponse sends message to the reply channel that corresponds to the
-// message ID (request ID)
+// handleResponse matches a reply or dispatches it as an inbound message.
 func (c *Connection) handleResponse(message *iso8583.Message) {
-	if isResponse(message) {
+	if c.isResponse(message) {
 		reqID, err := c.Opts.RequestIDGenerator.GenerateRequestID(message)
 		if err != nil {
 			c.handleError(fmt.Errorf("creating request ID:  %w", err))
 			return
 		}
 
-		// send response message to the reply channel
-		c.pendingRequestsMu.Lock()
-		response, found := c.respMap[reqID]
-		c.pendingRequestsMu.Unlock()
-
-		if found {
-			response.replyCh <- message
-		} else if c.Opts.InboundMessageHandler != nil {
-			go c.Opts.InboundMessageHandler(c, message)
-		} else {
+		if c.finishByID(reqID, message, nil) {
+			return
+		}
+		if c.Opts.InboundMessageHandler == nil {
 			c.handleError(fmt.Errorf("can't find request for ID: %s", reqID))
+			return
 		}
-	} else {
-		if c.Opts.InboundMessageHandler != nil {
-			go c.Opts.InboundMessageHandler(c, message)
-		}
+	}
+	if c.Opts.InboundMessageHandler != nil {
+		go c.Opts.InboundMessageHandler(c, message)
 	}
 }
 
@@ -823,8 +867,8 @@ func (c *Connection) Addr() string {
 	return c.addr
 }
 
-// RejectMessage returns RejectedMessageError to the response err channel that
-// corresponds to the ID of the rejectedMessage. This method is used to reject
+// RejectMessage completes the pending Send with a RejectedMessageError.
+// It returns an error if the ID has no active request. This method is used to reject
 // messages that were sent to the network and response was received, but
 // response code indicates that message was rejected. In many cases, such
 // rejection happens outside of normal request-response flow, so it is not
@@ -837,15 +881,9 @@ func (c *Connection) RejectMessage(rejectedMessage *iso8583.Message, rejectionEr
 		return fmt.Errorf("creating request ID:  %w", err)
 	}
 
-	c.pendingRequestsMu.Lock()
-	response, found := c.respMap[reqID]
-	c.pendingRequestsMu.Unlock()
-
-	if !found {
+	if !c.finishByID(reqID, nil, &RejectedMessageError{Err: rejectionError}) {
 		return fmt.Errorf("can't find response for ID: %s", reqID)
 	}
-
-	response.errCh <- &RejectedMessageError{Err: rejectionError}
 
 	return nil
 }

@@ -17,8 +17,8 @@ type Options struct {
 	// The default is 10 seconds.
 	ConnectTimeout time.Duration
 
-	// SendTimeout sets the timeout for a Send operation.
-	// The default is 30 seconds.
+	// SendTimeout bounds the wait for the writer and the result of Send or Reply.
+	// It does not cancel a write already in progress. The default is 30 seconds.
 	SendTimeout time.Duration
 
 	// IdleTime is the period at which the client will be sending ping
@@ -88,8 +88,12 @@ type Options struct {
 	// OnClose is called synchronously before a connection is closed
 	OnClose func(c *Connection) error
 
-	// RequestIDGenerator is used to generate a unique identifier for a request
-	// so that responses from the server can be matched to the original request.
+	// MTIPath identifies the four-digit MTI for response detection when
+	// field 0 is composite. An empty path uses Message.GetMTI().
+	MTIPath string
+
+	// RequestIDGenerator matches responses to requests. It must not block
+	// or call back into the connection.
 	RequestIDGenerator RequestIDGenerator
 
 	// MessageReader is used to read a message from the connection
@@ -312,7 +316,17 @@ func SetTLSConfig(cfg func(*tls.Config)) Option {
 	}
 }
 
-// RequestIDGenerator sets a RequestIDGenerator option
+// SetMTIPath selects the MTI using Message.UnmarshalPath, for example "0.2"
+// for subfield 2 of a composite field 0. It does not change the message.
+func SetMTIPath(path string) Option {
+	return func(o *Options) error {
+		o.MTIPath = path
+		return nil
+	}
+}
+
+// SetRequestIDGenerator sets the generator used to match responses to requests.
+// See [RequestIDGenerator] for the concurrency requirements.
 func SetRequestIDGenerator(g RequestIDGenerator) Option {
 	return func(o *Options) error {
 		o.RequestIDGenerator = g

@@ -78,7 +78,7 @@ The same helpers are exported as `examples.ReadMessageLength` and `examples.Writ
 The following `connection.Option` values are supported (see `options.go`). Defaults come from `GetDefaultOptions()`.
 
 * `ConnectTimeout` - timeout for establishing a new connection (default 10s)
-* `SendTimeout` - timeout for a `Send` operation (default 30s)
+* `SendTimeout` - timeout for `Send` and `Reply`, including the wait for the writer (default 30s). A timeout does not cancel a write already in progress.
 * `IdleTime` - period of inactivity (no messages sent) after which a ping message will be sent to the server (default 5s)
 * `ReadTimeout` - period of time to wait between reads before calling `ReadTimeoutHandler` (default 60s)
 * `PingHandler` - called when no message was sent during idle time. It should be safe for concurrent use.
@@ -91,6 +91,7 @@ The following `connection.Option` values are supported (see `options.go`). Defau
 * `OnConnect` / `OnConnectCtx` - called synchronously when a connection is established (e.g. to send a sign-on message). Each must return `error`. If both are set, `OnConnectCtx` is used.
 * `OnClose` / `OnCloseCtx` - called synchronously before we manually close the connection (e.g. to send a sign-off message). Each must return `error`. If both are set, `OnCloseCtx` is used. These are not called when the peer or a network error closes the connection.
 * `ClientCert`, `RootCAs`, `SetTLSConfig` - configure TLS / mTLS
+* `SetMTIPath` - field path for detecting responses in messages with a composite MTI (default: `message.GetMTI()`)
 * `SetRequestIDGenerator` - custom request/response matching (default: STAN, field 11)
 * `SetMessageReader` / `SetMessageWriter` - override how messages are read from or written to the connection. When set, the length reader/writer passed to `New` is ignored.
 
@@ -152,6 +153,8 @@ This section explains the various stages at which different handler functions ar
 - **`ErrorHandler (async)`**: This asynchronous handler is executed when an error occurs during message reading or writing.
 
 - **`ConnectionFailedHandlers` (via `WithConnectionFailedHandler`, async)**: These asynchronous handlers are called only when a connection fails due to network issues.
+
+With the default message reader and the length helpers above, a peer closing the connection between messages produces an error that matches `errors.Is(err, io.EOF)`. This can be expected for a short-lived session. A truncated header or a missing or incomplete body matches `io.ErrUnexpectedEOF` instead. Check the wrapped error rather than the `SafeError` text in `ErrorHandler`.
 
 #### On message receipt:
 
@@ -239,7 +242,21 @@ By default, `Send` matches a response to its request using the System Trace Audi
 creating request ID: STAN is missing
 ```
 
-Set field 11 on every request and have the server echo it on the response. To match on something else, implement `connection.RequestIDGenerator` and pass it with `connection.SetRequestIDGenerator`. The ID must be the same for a request and its response, so don't include fields that change in the reply (for example a raw MTI of `0800` vs `0810`) unless you normalize them:
+Each pending `Send` on a connection needs a unique ID. Reusing a reserved ID returns `connection.ErrDuplicateRequestID` without writing another message.
+
+If `Send` times out or a writer returns a `PackError` after writing starts, the connection reserves the ID until the first matching reply arrives or the connection closes. The late reply goes to `InboundMessageHandler` if configured, not to a newer `Send`. **If the peer never replies, the ID can remain reserved indefinitely** on that connection.
+
+A timeout in the queue or a failure or timeout during the built-in `message.Pack()` leaves the ID free because no bytes were sent. With `SetMessageWriter`, writing starts when the custom writer is called. Even if it reports a `PackError` before the timeout, the library cannot tell whether it already sent the message.
+
+Even after the first reply, avoid reusing the ID while duplicate replies or calls to `RejectMessage` for the previous request are possible. Both match by ID alone.
+
+Before comparing IDs, the connection checks the message function (third MTI digit) to distinguish a reply from an incoming request with the same STAN. If field 0 combines a network header and the MTI, `GetMTI()` can return the entire field, for example `ISO0060000200810`. For a spec where subfield 2 contains `0810`, pass `connection.SetMTIPath("0.2")` to `New` or `NewFrom`. This uses `message.UnmarshalPath` for response detection only; the message and its wire format are unchanged.
+
+Set field 11 on every request and have the server echo it on the response. To match on something else, implement `connection.RequestIDGenerator` and pass it with `connection.SetRequestIDGenerator`.
+
+`GenerateRequestID` must be safe for concurrent use and must not block or call back into the connection. In particular, never wait for a later message: the read loop cannot read it until `GenerateRequestID` returns.
+
+The ID must be the same for a request and its response, so don't include fields that change in the reply (for example a raw MTI of `0800` vs `0810`) unless you normalize them:
 
 ```go
 type mtiSTANGenerator struct{}
@@ -437,6 +454,8 @@ err = c.ConnectCtx(ctx)
 err = c.CloseCtx(ctx)
 // handle error
 ```
+
+The context passed to `CloseCtx` does not set a deadline for graceful shutdown. Even if `ctx` expires, `CloseCtx` waits for pending `Send` and `Reply` calls to finish and may return `nil`. If a concurrent connection failure takes over shutdown, canceling `ctx` can interrupt the wait for `Done()` without stopping cleanup.
 
 ## Benchmark
 
