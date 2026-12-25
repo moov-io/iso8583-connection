@@ -92,8 +92,8 @@ type Options struct {
 	// field 0 is composite. An empty path uses Message.GetMTI().
 	MTIPath string
 
-	// RequestIDGenerator is used to generate a unique identifier for a request
-	// so that responses from the server can be matched to the original request.
+	// RequestIDGenerator matches responses to requests. It must not block
+	// or call back into the connection.
 	RequestIDGenerator RequestIDGenerator
 
 	// MessageReader is used to read a message from the connection
@@ -325,7 +325,8 @@ func SetMTIPath(path string) Option {
 	}
 }
 
-// RequestIDGenerator sets a RequestIDGenerator option
+// SetRequestIDGenerator sets the generator used to match responses to requests.
+// See [RequestIDGenerator] for the concurrency requirements.
 func SetRequestIDGenerator(g RequestIDGenerator) Option {
 	return func(o *Options) error {
 		o.RequestIDGenerator = g

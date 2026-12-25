@@ -7,9 +7,12 @@ import (
 	"github.com/moov-io/iso8583"
 )
 
-// RequestIDGenerator is an interface that generates a unique identifier for a
-// request so that responses from the server can be matched to the original
-// request.
+// RequestIDGenerator generates the same ID for a request and its response.
+// The ID must be unique among pending requests on a connection.
+//
+// GenerateRequestID must be safe for concurrent use and must not block or
+// call back into the connection. The read loop calls it synchronously for
+// each response before reading the next message.
 type RequestIDGenerator interface {
 	GenerateRequestID(msg *iso8583.Message) (string, error)
 }

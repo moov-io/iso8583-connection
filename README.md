@@ -252,7 +252,11 @@ Even after the first reply, avoid reusing the ID while duplicate replies or call
 
 Before comparing IDs, the connection checks the message function (third MTI digit) to distinguish a reply from an incoming request with the same STAN. If field 0 combines a network header and the MTI, `GetMTI()` can return the entire field, for example `ISO0060000200810`. For a spec where subfield 2 contains `0810`, pass `connection.SetMTIPath("0.2")` to `New` or `NewFrom`. This uses `message.UnmarshalPath` for response detection only; the message and its wire format are unchanged.
 
-Set field 11 on every request and have the server echo it on the response. To match on something else, implement `connection.RequestIDGenerator` and pass it with `connection.SetRequestIDGenerator`. The ID must be the same for a request and its response, so don't include fields that change in the reply (for example a raw MTI of `0800` vs `0810`) unless you normalize them:
+Set field 11 on every request and have the server echo it on the response. To match on something else, implement `connection.RequestIDGenerator` and pass it with `connection.SetRequestIDGenerator`.
+
+`GenerateRequestID` must be safe for concurrent use and must not block or call back into the connection. In particular, never wait for a later message: the read loop cannot read it until `GenerateRequestID` returns.
+
+The ID must be the same for a request and its response, so don't include fields that change in the reply (for example a raw MTI of `0800` vs `0810`) unless you normalize them:
 
 ```go
 type mtiSTANGenerator struct{}
@@ -450,6 +454,8 @@ err = c.ConnectCtx(ctx)
 err = c.CloseCtx(ctx)
 // handle error
 ```
+
+The context passed to `CloseCtx` does not set a deadline for graceful shutdown. Even if `ctx` expires, `CloseCtx` waits for pending `Send` and `Reply` calls to finish and may return `nil`. If a concurrent connection failure takes over shutdown, canceling `ctx` can interrupt the wait for `Done()` without stopping cleanup.
 
 ## Benchmark
 

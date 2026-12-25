@@ -350,8 +350,14 @@ func (c *Connection) Close() error {
 	return c.CloseCtx(context.Background())
 }
 
-// CloseCtx waits for pending requests to complete and then closes network
-// connection with ISO 8583 server
+// CloseCtx starts graceful shutdown and passes ctx to OnCloseCtx if set.
+// If shutdown has already started, CloseCtx returns nil immediately.
+//
+// During graceful shutdown, canceling ctx does not interrupt the wait for
+// pending Send and Reply calls. CloseCtx may return nil after the deadline.
+// If a concurrent connection failure takes over shutdown, canceling ctx can
+// interrupt the wait for Done without stopping shutdown. In that case,
+// CloseCtx returns an error wrapping ctx.Err().
 func (c *Connection) CloseCtx(ctx context.Context) error {
 	c.mutex.Lock()
 	// if we are closing already, just return
