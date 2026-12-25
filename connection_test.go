@@ -10,9 +10,11 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -1331,6 +1333,307 @@ func TestClient_Send(t *testing.T) {
 			return server.ReceivedPings() > 0
 		}, 200*time.Millisecond, 50*time.Millisecond, "no ping messages were sent after read timeout")
 	})
+}
+
+func newPipeClient(t *testing.T, spec *iso8583.MessageSpec, opts ...connection.Option) (*connection.Connection, net.Conn) {
+	t.Helper()
+	transport, peer := net.Pipe()
+	c, err := connection.NewFrom(transport, spec, readMessageLength, writeMessageLength, opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, peer.Close())
+		require.NoError(t, c.Close())
+	})
+	require.NoError(t, peer.SetDeadline(time.Now().Add(10*time.Second)))
+	return c, peer
+}
+
+type sendResult struct {
+	reply *iso8583.Message
+	err   error
+}
+
+// Read the request from the wire so the peer controls when Send can finish.
+func sendOverPipe(t *testing.T, c *connection.Connection, peer net.Conn, msg *iso8583.Message) (*iso8583.Message, <-chan sendResult) {
+	t.Helper()
+	result := make(chan sendResult, 1)
+	go func() {
+		reply, err := c.Send(msg)
+		result <- sendResult{reply, err}
+	}()
+	wire := &messageIO{Spec: msg.GetSpec()}
+	request, err := wire.ReadMessage(peer)
+	require.NoError(t, err)
+	return request, result
+}
+
+type delayedResponseID struct{}
+
+func (delayedResponseID) GenerateRequestID(msg *iso8583.Message) (string, error) {
+	mti, err := msg.GetMTI()
+	if err != nil {
+		return "", err
+	}
+	if mti == "0810" {
+		time.Sleep(200 * time.Millisecond)
+	}
+	return msg.GetString(11)
+}
+
+func TestClient_PendingRequests(t *testing.T) {
+	wire := &messageIO{Spec: testSpec}
+	message := func(t *testing.T, id string) *iso8583.Message {
+		t.Helper()
+		msg := iso8583.NewMessage(testSpec)
+		msg.MTI("0800")
+		require.NoError(t, msg.Field(11, id))
+		return msg
+	}
+
+	t.Run("a timed out Reply does not stall the next write", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, peer := newPipeClient(t, testSpec, connection.SendTimeout(time.Second))
+			reply := message(t, "000001")
+			reply.MTI("0810")
+			require.ErrorIs(t, c.Reply(reply), connection.ErrSendTimeout)
+
+			// Let the write finish only after Reply has stopped waiting.
+			_, err := wire.ReadMessage(peer)
+			require.NoError(t, err)
+			req, result := sendOverPipe(t, c, peer, message(t, "000002"))
+			req.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, req))
+			require.NoError(t, (<-result).err)
+		})
+	})
+
+	t.Run("queued requests cannot match replies and respect timeouts and failure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			unmatched := make(chan *iso8583.Message, 1)
+			c, peer := newPipeClient(t, testSpec, connection.InboundMessageHandler(func(_ *connection.Connection, msg *iso8583.Message) {
+				unmatched <- msg
+			}))
+			// Keep the writer busy while a second request waits for its turn.
+			results := make(chan error, 2)
+			first := message(t, "000001")
+			go func() { results <- c.Reply(first) }()
+			synctest.Wait()
+			second := message(t, "000002")
+			go func() {
+				_, err := c.Send(second)
+				results <- err
+			}()
+			synctest.Wait()
+
+			late := message(t, "000002")
+			late.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, late))
+			synctest.Wait()
+			require.Len(t, unmatched, 1)
+			require.Empty(t, results)
+			_, err := c.Send(message(t, "000003"), connection.SendTimeout(time.Second))
+			require.ErrorIs(t, err, connection.ErrSendTimeout)
+
+			c.TriggerFailure(io.ErrClosedPipe)
+			synctest.Wait()
+			require.Len(t, results, 2)
+			require.ErrorIs(t, <-results, connection.ErrConnectionClosed)
+			require.ErrorIs(t, <-results, connection.ErrConnectionClosed)
+		})
+	})
+
+	t.Run("duplicate ID is not written or allowed to steal the first reply", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, peer := newPipeClient(t, testSpec, connection.SendTimeout(time.Second))
+			req, result := sendOverPipe(t, c, peer, message(t, "000001"))
+			_, err := c.Send(message(t, "000001"))
+			require.ErrorIs(t, err, connection.ErrDuplicateRequestID)
+
+			req.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, req))
+			first := <-result
+			require.NoError(t, first.err)
+			require.NotNil(t, first.reply)
+
+			// The next frame must be the new request, not the refused duplicate.
+			next := message(t, "000001")
+			require.NoError(t, next.Field(2, TestCaseReply))
+			req, result = sendOverPipe(t, c, peer, next)
+			code, err := req.GetString(2)
+			require.NoError(t, err)
+			require.Equal(t, TestCaseReply, code)
+			req.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, req))
+			require.NoError(t, (<-result).err)
+		})
+	})
+
+	t.Run("two replies followed by EOF are each delivered once", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			unmatched := make(chan *iso8583.Message, 2)
+			c, peer := newPipeClient(t, testSpec, connection.InboundMessageHandler(func(_ *connection.Connection, msg *iso8583.Message) {
+				unmatched <- msg
+			}))
+			req, result := sendOverPipe(t, c, peer, message(t, "000001"))
+			req.MTI("0810")
+			var frames bytes.Buffer
+			require.NoError(t, wire.WriteMessage(&frames, req))
+			require.NoError(t, req.Field(2, TestCaseReply))
+			require.NoError(t, wire.WriteMessage(&frames, req))
+			_, err := peer.Write(frames.Bytes())
+			require.NoError(t, err)
+			require.NoError(t, peer.Close())
+			synctest.Wait()
+
+			require.Len(t, result, 1)
+			first := <-result
+			require.NoError(t, first.err)
+			require.NotNil(t, first.reply)
+			require.Nil(t, first.reply.GetField(2))
+			require.Len(t, unmatched, 1)
+			require.NotNil(t, (<-unmatched).GetField(2))
+			select {
+			case <-c.Done():
+			default:
+				t.Fatal("connection did not shut down after EOF")
+			}
+		})
+	})
+
+	t.Run("read timeout resets before matching a response", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			timedOut := make(chan struct{}, 1)
+			c, peer := newPipeClient(t, testSpec, connection.SetRequestIDGenerator(delayedResponseID{}),
+				connection.ReadTimeout(time.Second),
+				connection.ReadTimeoutHandler(func(*connection.Connection) { timedOut <- struct{}{} }),
+			)
+			req, result := sendOverPipe(t, c, peer, message(t, "000001"))
+			time.Sleep(900 * time.Millisecond)
+			req.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, req))
+			require.NoError(t, (<-result).err)
+			synctest.Wait()
+			require.Empty(t, timedOut)
+		})
+	})
+
+	t.Run("a reply at the send deadline is handled as late", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			unmatched := make(chan *iso8583.Message, 1)
+			c, peer := newPipeClient(t, testSpec, connection.SendTimeout(time.Second),
+				connection.InboundMessageHandler(func(_ *connection.Connection, msg *iso8583.Message) { unmatched <- msg }),
+			)
+			req, result := sendOverPipe(t, c, peer, message(t, "000001"))
+			req.MTI("0810")
+			time.Sleep(time.Second)
+			require.NoError(t, wire.WriteMessage(peer, req))
+			synctest.Wait()
+			require.ErrorIs(t, (<-result).err, connection.ErrSendTimeout)
+			require.Len(t, unmatched, 1)
+		})
+	})
+
+	t.Run("only one rejection succeeds and a later reply is unmatched", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			unmatched := make(chan *iso8583.Message, 1)
+			c, peer := newPipeClient(t, testSpec, connection.InboundMessageHandler(func(_ *connection.Connection, msg *iso8583.Message) {
+				unmatched <- msg
+			}))
+			req, result := sendOverPipe(t, c, peer, message(t, "000001"))
+			reason := errors.New("declined")
+			rejections := make(chan error, 4)
+			for range cap(rejections) {
+				go func() { rejections <- c.RejectMessage(req, reason) }()
+			}
+			synctest.Wait()
+			require.Len(t, rejections, cap(rejections))
+			accepted := 0
+			for range cap(rejections) {
+				if <-rejections == nil {
+					accepted++
+				}
+			}
+			require.Equal(t, 1, accepted)
+			req.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, req))
+			synctest.Wait()
+			var rejected *connection.RejectedMessageError
+			require.ErrorAs(t, (<-result).err, &rejected)
+			require.ErrorIs(t, rejected, reason)
+			require.Len(t, unmatched, 1)
+		})
+	})
+}
+
+func TestClient_CompositeMTI(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		spec := &iso8583.MessageSpec{
+			Name: "ISO header followed by MTI",
+			Fields: map[int]field.Field{
+				0: field.NewComposite(&field.Spec{
+					Length: 16,
+					Pref:   prefix.ASCII.Fixed,
+					Tag:    &field.TagSpec{Sort: sort.Strings},
+					Subfields: map[string]field.Field{
+						"1": field.NewString(&field.Spec{Length: 12, Enc: encoding.ASCII, Pref: prefix.ASCII.Fixed}),
+						"2": testSpec.Fields[0],
+					},
+				}),
+				1:  testSpec.Fields[1],
+				11: testSpec.Fields[11],
+			},
+		}
+		inbound := make(chan *iso8583.Message, 2)
+		c, peer := newPipeClient(t, spec, connection.SendTimeout(time.Second),
+			connection.SetMTIPath("0.2"),
+			connection.InboundMessageHandler(func(_ *connection.Connection, msg *iso8583.Message) { inbound <- msg }),
+		)
+		msg := iso8583.NewMessage(spec)
+		require.NoError(t, msg.Field(0, "ISO0060000200800"))
+		require.NoError(t, msg.Field(11, "000001"))
+		request, result := sendOverPipe(t, c, peer, msg)
+
+		// An incoming request with the same STAN must not resolve Send.
+		wire := &messageIO{Spec: spec}
+		require.NoError(t, wire.WriteMessage(peer, request))
+		require.NoError(t, request.Field(0, "ISO0060000200810"))
+		require.NoError(t, wire.WriteMessage(peer, request))
+		got := <-result
+		require.NoError(t, got.err)
+		mti, err := got.reply.GetMTI()
+		require.NoError(t, err)
+		require.Equal(t, "ISO0060000200810", mti)
+		synctest.Wait()
+		require.Len(t, inbound, 1)
+	})
+}
+
+func TestClient_PeerEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{"between messages", nil, io.EOF},
+		{"partial header", []byte{0}, io.ErrUnexpectedEOF},
+		{"missing body", []byte{0, 2}, io.ErrUnexpectedEOF},
+		{"partial body", []byte{0, 2, 1}, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				errs := make(chan error, 1)
+				_, peer := newPipeClient(t, testSpec, connection.ErrorHandler(func(err error) { errs <- err }))
+				if len(tc.data) > 0 {
+					_, err := peer.Write(tc.data)
+					require.NoError(t, err)
+				}
+				require.NoError(t, peer.Close())
+				synctest.Wait()
+				require.Len(t, errs, 1)
+				require.ErrorIs(t, <-errs, tc.want)
+			})
+		})
+	}
 }
 
 func TestClient_Options(t *testing.T) {
