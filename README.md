@@ -244,7 +244,9 @@ creating request ID: STAN is missing
 
 Each pending `Send` on a connection needs a unique ID. Reusing a reserved ID returns `connection.ErrDuplicateRequestID` without writing another message.
 
-If `Send` times out after the writer starts, the connection reserves the ID until the first matching reply arrives or the connection closes. The late reply goes to `InboundMessageHandler` if configured, not to a newer `Send`. **If the peer never replies, the ID can remain reserved indefinitely** on that connection. A timeout while waiting for the writer or a packing failure does not leave a reservation.
+If `Send` times out or a writer returns a `PackError` after writing starts, the connection reserves the ID until the first matching reply arrives or the connection closes. The late reply goes to `InboundMessageHandler` if configured, not to a newer `Send`. **If the peer never replies, the ID can remain reserved indefinitely** on that connection.
+
+A timeout in the queue or a failure or timeout during the built-in `message.Pack()` leaves the ID free because no bytes were sent. With `SetMessageWriter`, writing starts when the custom writer is called. Even if it reports a `PackError` before the timeout, the library cannot tell whether it already sent the message.
 
 Even after the first reply, avoid reusing the ID while duplicate replies or calls to `RejectMessage` for the previous request are possible. Both match by ID alone.
 

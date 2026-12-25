@@ -1367,11 +1367,28 @@ func sendOverPipe(t *testing.T, c *connection.Connection, peer net.Conn, msg *is
 	return request, result
 }
 
-type delayedWriter struct{ *messageIO }
+type delayedPackFailure struct{}
 
-func (w delayedWriter) WriteMessage(dst io.Writer, msg *iso8583.Message) error {
+func (delayedPackFailure) Pack([]byte, *field.Spec) ([]byte, error) {
 	time.Sleep(time.Second)
-	return w.messageIO.WriteMessage(dst, msg)
+	return nil, errors.New("packing failed")
+}
+
+type packErrorAfterWrite struct {
+	*messageIO
+	release <-chan struct{}
+}
+
+func (w *packErrorAfterWrite) WriteMessage(dst io.Writer, msg *iso8583.Message) error {
+	if err := w.messageIO.WriteMessage(dst, msg); err != nil {
+		return err
+	}
+	if w.release != nil {
+		<-w.release
+		w.release = nil
+		return &iso8583Errors.PackError{Err: errors.New("failed after writing")}
+	}
+	return nil
 }
 
 type delayedResponseID struct{}
@@ -1540,14 +1557,22 @@ func TestClient_PendingRequests(t *testing.T) {
 		})
 	})
 
-	t.Run("a pack error after timeout releases the ID", func(t *testing.T) {
+	t.Run("a built-in packing failure after timeout releases the ID", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			c, peer := newPipeClient(t, testSpec, connection.SetMessageWriter(delayedWriter{wire}))
+			errs := make(chan error, 1)
+			c, peer := newPipeClient(t, testSpec, connection.ErrorHandler(func(err error) { errs <- err }))
 			invalid := message(t, "000001")
-			invalid.MTI("1") // invalid length, so packing fails after the timeout
+			mti := invalid.GetField(0)
+			spec := *mti.Spec()
+			spec.Packer = delayedPackFailure{}
+			mti.SetSpec(&spec)
 			_, err := c.Send(invalid, connection.SendTimeout(100*time.Millisecond))
 			require.ErrorIs(t, err, connection.ErrSendTimeout)
 			time.Sleep(time.Second)
+			synctest.Wait()
+			require.Len(t, errs, 1)
+			var packErr *iso8583Errors.PackError
+			require.ErrorAs(t, <-errs, &packErr)
 
 			req, result := sendOverPipe(t, c, peer, message(t, "000001"))
 			req.MTI("0810")
@@ -1555,6 +1580,53 @@ func TestClient_PendingRequests(t *testing.T) {
 			require.NoError(t, (<-result).err)
 		})
 	})
+
+	for _, tc := range []struct {
+		name         string
+		afterTimeout bool
+	}{
+		{"custom writer reports PackError before timeout", false},
+		{"custom writer reports PackError after timeout", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				unmatched := make(chan *iso8583.Message, 1)
+				c, peer := newPipeClient(t, testSpec, connection.SendTimeout(time.Second),
+					connection.SetMessageWriter(&packErrorAfterWrite{messageIO: wire, release: release}),
+					connection.InboundMessageHandler(func(_ *connection.Connection, msg *iso8583.Message) { unmatched <- msg }),
+				)
+				late, first := sendOverPipe(t, c, peer, message(t, "000001"))
+				if !tc.afterTimeout {
+					close(release)
+				}
+				got := <-first
+				if tc.afterTimeout {
+					close(release)
+					require.ErrorIs(t, got.err, connection.ErrSendTimeout)
+				} else {
+					var packErr *iso8583Errors.PackError
+					require.ErrorAs(t, got.err, &packErr)
+				}
+				synctest.Wait()
+
+				_, err := c.Send(message(t, "000001"))
+				require.ErrorIs(t, err, connection.ErrDuplicateRequestID)
+				late.MTI("0810")
+				require.NoError(t, wire.WriteMessage(peer, late))
+				synctest.Wait()
+				require.Len(t, unmatched, 1)
+				id, err := (<-unmatched).GetString(11)
+				require.NoError(t, err)
+				require.Equal(t, "000001", id)
+
+				req, result := sendOverPipe(t, c, peer, message(t, "000001"))
+				req.MTI("0810")
+				require.NoError(t, wire.WriteMessage(peer, req))
+				require.NoError(t, (<-result).err)
+			})
+		})
+	}
 
 	t.Run("two replies followed by EOF are each delivered once", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
