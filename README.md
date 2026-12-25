@@ -242,7 +242,11 @@ By default, `Send` matches a response to its request using the System Trace Audi
 creating request ID: STAN is missing
 ```
 
-Each pending `Send` on a connection needs a unique ID. A concurrent `Send` with the same ID returns `connection.ErrDuplicateRequestID` without writing a second message. Once a request completes, additional replies go to `InboundMessageHandler` if configured. Avoid reusing IDs while a late reply or a call to `RejectMessage` for the earlier request is still possible: both match by ID alone.
+Each pending `Send` on a connection needs a unique ID. Reusing a reserved ID returns `connection.ErrDuplicateRequestID` without writing another message.
+
+If `Send` times out after the writer starts, the connection reserves the ID until the first matching reply arrives or the connection closes. The late reply goes to `InboundMessageHandler` if configured, not to a newer `Send`. **If the peer never replies, the ID can remain reserved indefinitely** on that connection. A timeout while waiting for the writer or a packing failure does not leave a reservation.
+
+Even after the first reply, avoid reusing the ID while duplicate replies or calls to `RejectMessage` for the previous request are possible. Both match by ID alone.
 
 Before comparing IDs, the connection checks the message function (third MTI digit) to distinguish a reply from an incoming request with the same STAN. If field 0 combines a network header and the MTI, `GetMTI()` can return the entire field, for example `ISO0060000200810`. For a spec where subfield 2 contains `0810`, pass `connection.SetMTIPath("0.2")` to `New` or `NewFrom`. This uses `message.UnmarshalPath` for response detection only; the message and its wire format are unchanged.
 

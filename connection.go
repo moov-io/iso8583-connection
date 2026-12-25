@@ -89,7 +89,8 @@ type Connection struct {
 
 	// Serialize failure, request completion and changes to the fields below.
 	// No network I/O or application callbacks run under this lock.
-	mutex   sync.Mutex
+	mutex sync.Mutex
+	// A nil entry reserves a timed-out ID without retaining the message.
 	respMap map[string]*request
 
 	// graceful close has been initiated; prevents repeated OnClose calls
@@ -302,6 +303,9 @@ func (c *Connection) close() error {
 	// wait for all requests to complete before closing the connection
 	c.wg.Wait()
 
+	c.mutex.Lock()
+	c.respMap = nil // release IDs for which the peer never replied
+	c.mutex.Unlock()
 	close(c.done)
 
 	if c.conn != nil {
@@ -428,11 +432,18 @@ func (c *Connection) finishLocked(req *request, reply *iso8583.Message, err erro
 		return false
 	default:
 	}
+	stopErr := c.requestError(req)
 	if !req.isReply {
-		delete(c.respMap, req.requestID)
+		// A started write may reach the peer even after Send returns. If
+		// the reply itself raced the timer, it already resolves the ID.
+		if req.active && stopErr == ErrSendTimeout && reply == nil {
+			c.respMap[req.requestID] = nil
+		} else {
+			delete(c.respMap, req.requestID)
+		}
 	}
 	defer close(req.done)
-	if stopErr := c.requestError(req); stopErr != nil {
+	if stopErr != nil {
 		req.err = stopErr
 		return false
 	}
@@ -446,11 +457,29 @@ func (c *Connection) finish(req *request, err error) {
 	c.finishLocked(req, nil, err)
 }
 
+func (c *Connection) failPack(req *request, err error) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.finishLocked(req, nil, err)
+	// Packing failed before any bytes were written. Even if Send timed
+	// out while packing, there is no reply to wait for.
+	if !req.isReply && c.respMap[req.requestID] == nil {
+		delete(c.respMap, req.requestID)
+	}
+}
+
 func (c *Connection) finishByID(id string, reply *iso8583.Message, err error) bool {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	req := c.respMap[id]
-	if req == nil || !req.active {
+	if req == nil {
+		// Only a real reply consumes the reservation, not RejectMessage.
+		if reply != nil {
+			delete(c.respMap, id)
+		}
+		return false
+	}
+	if !req.active {
 		return false
 	}
 	return c.finishLocked(req, reply, err)
@@ -491,9 +520,10 @@ func (c *Connection) send(req *request, timeout time.Duration) (*iso8583.Message
 // Send sends message and waits for the response. You can pass optional
 // parameters to the Send method using functional options pattern. Currently,
 // only SendTimeout option is supported. Using it, you can set specific send
-// timeout value for the `Send` method call. If another Send on this connection
-// has the same pending request ID, Send returns ErrDuplicateRequestID without
-// writing the message.
+// timeout value for the `Send` method call. Send returns ErrDuplicateRequestID
+// without writing if the ID is already pending on this connection. If a write
+// starts and Send times out, the ID stays reserved until a reply arrives or
+// the connection closes. A timeout while queued does not reserve the ID.
 // Example:
 //
 //	conn.Send(msg, connection.SendTimeout(5 * time.Second))
@@ -660,7 +690,7 @@ func (c *Connection) writeLoop() {
 				var packErr *iso8583Errors.PackError
 				if errors.As(err, &packErr) {
 					// A pack error affects only this message, not the connection.
-					c.finish(req, err)
+					c.failPack(req, err)
 					err = nil
 				}
 			} else if req.isReply {

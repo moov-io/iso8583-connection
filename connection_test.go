@@ -1367,6 +1367,13 @@ func sendOverPipe(t *testing.T, c *connection.Connection, peer net.Conn, msg *is
 	return request, result
 }
 
+type delayedWriter struct{ *messageIO }
+
+func (w delayedWriter) WriteMessage(dst io.Writer, msg *iso8583.Message) error {
+	time.Sleep(time.Second)
+	return w.messageIO.WriteMessage(dst, msg)
+}
+
 type delayedResponseID struct{}
 
 func (delayedResponseID) GenerateRequestID(msg *iso8583.Message) (string, error) {
@@ -1468,6 +1475,87 @@ func TestClient_PendingRequests(t *testing.T) {
 		})
 	})
 
+	t.Run("a timed out ID stays reserved until the late reply arrives", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			unmatched := make(chan *iso8583.Message, 1)
+			c, peer := newPipeClient(t, testSpec, connection.SendTimeout(time.Second),
+				connection.InboundMessageHandler(func(_ *connection.Connection, msg *iso8583.Message) { unmatched <- msg }),
+			)
+			late, first := sendOverPipe(t, c, peer, message(t, "000001"))
+			require.ErrorIs(t, (<-first).err, connection.ErrSendTimeout)
+			require.Error(t, c.RejectMessage(late, errors.New("already timed out")))
+
+			// Let a buggy implementation register the second Send before the
+			// first reply arrives, without reading another frame from the pipe.
+			second := make(chan sendResult, 1)
+			retry := message(t, "000001")
+			go func() {
+				reply, err := c.Send(retry)
+				second <- sendResult{reply, err}
+			}()
+			synctest.Wait()
+			late.MTI("0810")
+			require.NoError(t, late.Field(2, TestCaseDelayedResponse))
+			require.NoError(t, wire.WriteMessage(peer, late))
+			synctest.Wait()
+			require.Len(t, second, 1)
+			got := <-second
+			require.ErrorIs(t, got.err, connection.ErrDuplicateRequestID)
+			require.Nil(t, got.reply)
+			require.Len(t, unmatched, 1)
+			code, err := (<-unmatched).GetString(2)
+			require.NoError(t, err)
+			require.Equal(t, TestCaseDelayedResponse, code)
+
+			// Reuse is safe now. The refused retry must not be on the wire.
+			next := message(t, "000001")
+			require.NoError(t, next.Field(2, TestCaseReply))
+			req, result := sendOverPipe(t, c, peer, next)
+			code, err = req.GetString(2)
+			require.NoError(t, err)
+			require.Equal(t, TestCaseReply, code)
+			req.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, req))
+			require.NoError(t, (<-result).err)
+		})
+	})
+
+	t.Run("a queued timeout releases its ID but a blocked write does not", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, peer := newPipeClient(t, testSpec, connection.SendTimeout(time.Second))
+			// With no reader the first write blocks and the second stays queued.
+			_, err := c.Send(message(t, "000001"))
+			require.ErrorIs(t, err, connection.ErrSendTimeout)
+			_, err = c.Send(message(t, "000002"))
+			require.ErrorIs(t, err, connection.ErrSendTimeout)
+			_, err = c.Send(message(t, "000001"))
+			require.ErrorIs(t, err, connection.ErrDuplicateRequestID)
+
+			_, err = wire.ReadMessage(peer)
+			require.NoError(t, err)
+			req, result := sendOverPipe(t, c, peer, message(t, "000002"))
+			req.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, req))
+			require.NoError(t, (<-result).err)
+		})
+	})
+
+	t.Run("a pack error after timeout releases the ID", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, peer := newPipeClient(t, testSpec, connection.SetMessageWriter(delayedWriter{wire}))
+			invalid := message(t, "000001")
+			invalid.MTI("1") // invalid length, so packing fails after the timeout
+			_, err := c.Send(invalid, connection.SendTimeout(100*time.Millisecond))
+			require.ErrorIs(t, err, connection.ErrSendTimeout)
+			time.Sleep(time.Second)
+
+			req, result := sendOverPipe(t, c, peer, message(t, "000001"))
+			req.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, req))
+			require.NoError(t, (<-result).err)
+		})
+	})
+
 	t.Run("two replies followed by EOF are each delivered once", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			unmatched := make(chan *iso8583.Message, 2)
@@ -1530,6 +1618,12 @@ func TestClient_PendingRequests(t *testing.T) {
 			synctest.Wait()
 			require.ErrorIs(t, (<-result).err, connection.ErrSendTimeout)
 			require.Len(t, unmatched, 1)
+
+			// The reply consumed the ID even if it beat the timer goroutine.
+			req, result = sendOverPipe(t, c, peer, message(t, "000001"))
+			req.MTI("0810")
+			require.NoError(t, wire.WriteMessage(peer, req))
+			require.NoError(t, (<-result).err)
 		})
 	})
 
